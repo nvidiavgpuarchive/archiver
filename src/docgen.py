@@ -9,7 +9,9 @@ nvidiavgpuarchive/index repository) from the verified database entries.
 
 Each category's entries are split into a tree: first by category, then by the
 fields in its partition order (platform, platform version, ...). A group with
-15 entries or fewer, or at the deepest level, becomes a plain file list.
+15 entries or fewer, or at the deepest level, becomes a plain file list,
+except that the first two levels (the README's sections and table rows) are
+always split.
 Templates are in templates/; templates/static/ is copied over as is.
 """
 
@@ -36,6 +38,7 @@ from utils.formatting import is_number
 Tree = dict[str, Any] | list[str]
 
 MAX_FILELIST_SIZE = 15  # groups this small aren't split further
+ALWAYS_SPLIT_LEVELS = 2  # category and platform: the README's sections and rows
 MAX_DEPTH = 5
 
 # Fields used to order entries within a group, after the partition fields.
@@ -288,8 +291,9 @@ def _partition(
 
     def split(group: list[str], level: int) -> Tree:
         group = sorted(group, key=sort_key, reverse=True)
-        # The top level (category) is always split, so the tree is always a dict.
-        if level > 0 and (len(group) <= MAX_FILELIST_SIZE or level >= max_depth):
+        if level >= ALWAYS_SPLIT_LEVELS and (
+            len(group) <= MAX_FILELIST_SIZE or level >= max_depth
+        ):
             return group
 
         groups: dict[str, list[str]] = {}
@@ -301,7 +305,7 @@ def _partition(
         }
 
         # If every branch would hold a single entry, list the entries directly.
-        if level > 0 and all(
+        if level >= ALWAYS_SPLIT_LEVELS and all(
             isinstance(branch, list) and len(branch) == 1 and isinstance(branch[0], str)
             for branch in tree.values()
         ):

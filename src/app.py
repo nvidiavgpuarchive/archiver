@@ -88,7 +88,9 @@ async def run_sync(
 
     ui = TerminalUI()
     shutdown = asyncio.Event()
-    signal.signal(signal.SIGINT, ShutdownSignalHandler(shutdown, ui))
+    previous_sigint_handler = signal.signal(
+        signal.SIGINT, ShutdownSignalHandler(shutdown, ui)
+    )
     signal.siginterrupt(signal.SIGINT, False)
 
     db.mark_all_pending_incomplete()
@@ -117,6 +119,7 @@ async def run_sync(
 
         remove_dir(download_dir)
         os.mkdir(download_dir)
+        signal.signal(signal.SIGINT, previous_sigint_handler)
         _logger.info("Program stopped.")
 
 
