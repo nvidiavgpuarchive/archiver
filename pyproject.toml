@@ -6,15 +6,11 @@ dependencies = [
     "aiofiles==25.1.0",
     "aiohttp==3.14.0",
     "aioimaplib==2.0.1",
-    "black==26.5.1",
     "internetarchive==5.9.0",
     "jinja2==3.1.6",
     "playwright==1.60.0",
     "pony==0.7.19",
-    "pre-commit==4.6.0",
     "psutil==7.2.2",
-    "pytest==9.0.3",
-    "pytest-asyncio==1.4.0",
     "pyyaml==6.0.3",
     "rich==15.0.0",
     "rich-argparse==1.8.0",
@@ -22,5 +18,24 @@ dependencies = [
     "typing-extensions==4.15.0",
 ]
 
+[dependency-groups]
+dev = [
+    "black==26.5.1",
+    "isort==5.13.2",
+    "pre-commit==4.6.0",
+    "pytest==9.0.3",
+    "pytest-asyncio==1.4.0",
+    "ruff==0.17.8",
+]
+
 [tool.isort]
-   profile = "black"
+profile = "black"
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Pyflakes, bugbear, bare except, comparisons to True/False/None, and
+# loops with a useless `else`.
+select = ["F", "B", "E711", "E712", "E722", "PLW0120"]
