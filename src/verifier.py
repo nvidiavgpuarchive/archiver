@@ -8,9 +8,9 @@ import app_config
 import db
 import utils
 from db import ArchiveEntry, VerificationState
-from ia import IAClient
+from ia_client import IAClient
 from logger import get_logger
-from main_worker import WorkerState
+from worker import WorkerState
 
 
 @dataclass

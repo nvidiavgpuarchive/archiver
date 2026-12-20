@@ -14,7 +14,7 @@ import db
 import utils
 from db import VerificationState
 from downloader import AsyncChunkDownloader
-from ia import IAClient
+from ia_client import IAClient
 from logger import get_logger
 
 

@@ -16,7 +16,7 @@ import utils
 from db import ArchiveEntry, DriverMeta, FileChecksum, VerificationState
 from domain import QueueItem
 from downloader import AsyncChunkDownloader
-from ia import IAClient
+from ia_client import IAClient
 from logger import get_logger
 
 

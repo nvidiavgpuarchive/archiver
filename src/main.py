@@ -11,13 +11,13 @@ from pony.orm import select
 from rich_argparse import RichHelpFormatter
 
 import app_config
-from aws_s3 import AwsS3
+from sources.aws_s3 import AwsS3
 from db import ArchiveEntry, DriverMeta, sync_meta_to_db
 from gmail_client import GmailClient
-from main_tui import *
-from main_verification import VerificationWorker
-from main_worker import Worker
-from nvidia_portal import NvidiaWebPortal
+from tui import *
+from verifier import VerificationWorker
+from worker import Worker
+from sources.nvidia import NvidiaWebPortal
 
 _logger = get_logger(__name__)
 
