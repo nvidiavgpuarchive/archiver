@@ -250,3 +250,7 @@ cython_debug/
 
 # Local Claude Code instructions
 CLAUDE.md
+
+# Local databases and backups (the real one lives in config/, already ignored)
+*.sqlite
+*.sqlite.bak
