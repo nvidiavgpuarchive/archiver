@@ -1,23 +1,45 @@
-# worker and verification worker logic extracted from main
+"""
+Workers take drivers off the queue and archive them one at a time:
+
+    download -> check the zip's CRC -> hash -> upload to the Internet Archive
+    -> record the checksums in the database
+
+The archive entry then waits as NOT_VERIFIED until the verifier confirms the
+upload. If any step fails the entry is marked INCOMPLETE and the main loop
+queues it again later.
+"""
+
 import asyncio
 import hashlib
 import os
 import random
 import re
 import string
-import traceback
-from datetime import datetime
+import tempfile
 from enum import Enum
 
-from pony.orm import db_session
-
-import app_config
-import utils
-from db import ArchiveEntry, DriverMeta, FileChecksum, VerificationState
+import db
+from app_config import AppConfig
 from domain import QueueItem
 from downloader import AsyncChunkDownloader
+from errors import ArchiverError, DownloadError
 from ia_client import IAClient
 from logger import get_logger
+from utils.aio import is_link_alive, run_until_shutdown
+from utils.files import remove_dir, zip_crc_ok, zip_list_files
+from utils.formatting import html_code_block
+from utils.hashing import hash_file
+
+HASH_ALGORITHMS = [
+    hashlib.md5,
+    hashlib.sha1,
+    hashlib.sha256,
+    hashlib.sha512,
+    hashlib.blake2b,
+]
+
+# Files bigger than this are uploaded to the Internet Archive in parts.
+MULTIPART_UPLOAD_THRESHOLD = 256 * 1024**2
 
 
 class WorkerState(Enum):
@@ -27,426 +49,247 @@ class WorkerState(Enum):
 
 
 class Worker:
-
-    def __init__(self, worker_id: int, queue: asyncio.Queue) -> None:
+    def __init__(
+        self,
+        worker_id: int,
+        queue: asyncio.Queue,
+        config: AppConfig,
+        ia_client: IAClient,
+    ) -> None:
         self._worker_id = worker_id
         self._queue = queue
-
-        self._config = app_config.load_config()
+        self._config = config
+        self._ia = ia_client
         self._logger = get_logger(f"worker {worker_id}")
+
         self._state = WorkerState.IDLE
         self._task: asyncio.Task | None = None
-        self._shutdown: asyncio.Event | None = None
-
-    # Lifetime Control
-    ##
+        self._shutdown = asyncio.Event()
 
     def is_idle(self) -> bool:
         return self._state == WorkerState.IDLE
 
     async def start(self) -> "Worker":
         self._task = asyncio.create_task(self._run())
-        self._shutdown = asyncio.Event()  # worker manages its own shutdown event
         return self
 
     async def stop(self) -> None:
+        """Finish the current item (downloads are interrupted, uploads are not) and stop."""
         if self._task and not self._task.done():
             self._shutdown.set()
             await self._task
 
     async def _run(self) -> None:
-        """Main worker loop."""
         self._logger.info(f"Worker {self._worker_id} started.")
-
         try:
             while not self._shutdown.is_set():
                 try:
                     item = await asyncio.wait_for(self._queue.get(), timeout=1)
-                    self._logger.info(f"Got task: '{item['meta']['description']}'")
-                    self._state = WorkerState.RUNNING
                 except asyncio.TimeoutError:
                     self._state = WorkerState.IDLE
                     continue
-                except Exception as e:
-                    self._logger.exception(f"Error getting task from queue: {e}")
-                    self._state = WorkerState.RUNNING
-                    continue
 
-                # Create archive entry first to reserve identifier
-                try:
-                    identifier = await self._create_pending_archive_entry(item)
-                except Exception as e:
-                    self._logger.exception(
-                        f"Failed to create pending archive entry: {e}"
-                    )
-                    continue
-
-                # Process the task
-                working_dir = self._create_working_dir()
-                filepath_list = []
-                try:
-                    filepath_list = await self._handle_item(
-                        item, identifier, working_dir
-                    )
-                except Exception as e:
-                    self._logger.warning(f"Task processing failed: {e}")
-                    await self._mark_archive_incomplete(identifier)
-                finally:
-                    await self._cleanup_files(filepath_list, working_dir)
+                self._state = WorkerState.RUNNING
+                self._logger.info(f"Got task: '{item['meta']['description']}'")
+                await self._process(item)
         except Exception as e:
             self._logger.exception(f"Worker {self._worker_id} crashed: {e}")
         finally:
             self._state = WorkerState.DEAD
             self._logger.info("Stopped.")
 
-    # Actual Business Logic
-    ##
+    async def _process(self, item: QueueItem) -> None:
+        """Archive one item, marking its entry INCOMPLETE if anything fails."""
+        try:
+            identifier = await self._reserve_archive_entry(item)
+        except Exception as e:
+            self._logger.exception(f"Failed to create pending archive entry: {e}")
+            return
 
-    async def _handle_item(
+        working_dir = tempfile.mkdtemp(dir=self._config.global_.download_dir)
+        try:
+            await self._archive(item, identifier, working_dir)
+        except Exception as e:
+            self._logger.warning(f"Task processing failed: {e}")
+            await asyncio.to_thread(db.mark_incomplete, identifier)
+            self._logger.info(f"ArchiveEntry '{identifier}' marked as incomplete.")
+        finally:
+            await asyncio.to_thread(remove_dir, working_dir)
+
+    async def _archive(
         self, item: QueueItem, identifier: str, working_dir: str
-    ) -> list[str]:
-        """Handle a single task and return working_dir and filepath_list for cleanup."""
-
-        # Create working directory
-
-        # Download files
-        filepath_list = await self._download_files(item, working_dir)
-        if not filepath_list:
-            raise Exception("Download failed.")
-
-        if self._shutdown.is_set():  # incase shutdown comes
-            raise Exception("Shutdown received.")
-
-        # Verify files
-        if not await self._verify_files(filepath_list):
-            raise Exception("CRC checksum failed.")
-
-        main_filepath = filepath_list[0]
-
-        # Process checksums and metadata
-        main_filename = os.path.basename(main_filepath)
-        hash_dict = await self._compute_hashes(filepath_list)
-        main_checksum_d = hash_dict[main_filename]
-
-        # Upload to IA
-        if not await self._upload_to_ia(item, filepath_list, identifier, hash_dict):
-            raise Exception("Upload to IA failed.")
-
-        # Update a database with file checksums
-        await self._update_db_on_complete(identifier, main_filepath, main_checksum_d)
-
-        return filepath_list
-
-    async def _download_files(self, item: QueueItem, working_dir: str) -> list[str]:
-        """Download files and return a list of file paths."""
-        https_proxy = self._config.global_.https_proxy
-        download_cookies = item["download"].get("cookies")
-        self._logger.debug("Downloading with cookies.")
-
-        if not await utils.is_link_alive(
-            item["download"]["url"], proxy=https_proxy, cookies=download_cookies
-        ):
-            self._logger.info(
-                f"Download link {item["download"]["url"]} expired, skipping."
-            )
-            return []
-
-        num_chunks = self._config.downloader.num_chunks
-        filepath_list = []
-
-        try:
-            # Download the main file
-            async with AsyncChunkDownloader(
-                item["download"]["url"],
-                working_dir,
-                num_chunks=num_chunks,
-                proxy=https_proxy,
-                cookies=download_cookies,
-            ) as downloader:
-                main_filepath = await utils.run_with_shutdown(
-                    downloader.download(), self._shutdown
-                )
-                if not main_filepath:
-                    return []
-                filepath_list.append(main_filepath)
-
-            # Download a checksum file if available
-            if item["download"]["checksumUrl"]:
-                checksum_filepath = None
-                for attempt in range(3):
-                    try:
-                        async with AsyncChunkDownloader(
-                            item["download"]["checksumUrl"],
-                            working_dir,
-                            proxy=https_proxy,
-                            cookies=download_cookies,
-                        ) as downloader:
-                            checksum_filepath = await utils.run_with_shutdown(
-                                downloader.download(), self._shutdown
-                            )
-                            if checksum_filepath:
-                                filepath_list.append(checksum_filepath)
-                                break
-                    except Exception as e:
-                        self._logger.debug(
-                            f"Checksum download attempt {attempt+1} failed for {item['download']['checksumUrl']}: {e}"
-                        )
-                if not checksum_filepath:
-                    self._logger.warning(
-                        f"Checksum file {item['download']['checksumUrl']} failed after 3 attempts. Skipping."
-                    )
-
-        except Exception as e:
-            self._logger.warning(f"Download {item["download"]["url"]} failed: {e}")
-            return []
-
-        # Verify all files exist
-        if utils.check_non_exist(filepath_list):
-            self._logger.error(
-                f"Some file download failed for {item["download"]["url"]}"
-            )
-            return []
-
-        return filepath_list
-
-    async def _verify_files(self, filepath_list: list[str]) -> bool:
-        """Verify downloaded files (CRC check for zip files)."""
-        main_filepath = filepath_list[0]
-        main_filename = os.path.basename(main_filepath)
-
-        self._logger.info(f"Generate checksum for {main_filepath}")
-
-        # CRC verification for zip files
-        if main_filepath.endswith(".zip"):
-            if not await utils.zip_verify_crc(main_filepath):
-                self._logger.warning(f"CRC checksum failed, {
-                                     main_filepath} corrupted.")
-                return False
-            self._logger.info(f"CRC checksum passed. '{
-                              main_filename}' is good.")
-
-        return True
-
-    async def _compute_hashes(
-        self, filepath_list: list[str]
-    ) -> dict[str, dict[str, str]]:
-        """Compute hashes for all files."""
-        hash_algorithms = [
-            hashlib.md5,
-            hashlib.sha1,
-            hashlib.sha256,
-            hashlib.sha512,
-            hashlib.blake2b,
-        ]
-
-        hash_list = await asyncio.gather(
-            *(
-                asyncio.to_thread(utils.sync_multihash, fp, hash_algorithms)
-                for fp in filepath_list
-            )
-        )
-
-        return {
-            os.path.basename(filepath_list[i]): hash_list[i]
-            for i in range(len(hash_list))
-        }
-
-    async def _upload_to_ia(
-        self,
-        task: QueueItem,
-        filepath_list: list[str],
-        identifier: str,
-        hash_dict: dict[str, dict[str, str]],
-    ) -> bool:
-        """Upload files to Internet Archive using the pre-allocated identifier."""
-        self._logger.info(f"Start uploading '{identifier}' to IA.")
-
-        https_proxy = self._config.global_.https_proxy
-        main_filepath = filepath_list[0]
-        main_filename = os.path.basename(main_filepath)
-        main_checksum_d = hash_dict[main_filename]
-
-        # Prepare metadata
-        ia_description = self._config.ia.common_description
-        if main_filename.endswith(".zip"):
-            file_list = await asyncio.to_thread(utils.zip_listfiles, main_filepath)
-            ia_description += (
-                "<br><p><strong>Files</strong></p>"
-                + utils.text_to_html_code_block("\n".join(file_list))
-                + "<br><hr>"
-            )
-
-        custom_metadata = task["meta"] | {
-            "checksum-" + k: v for k, v in main_checksum_d.items()
-        }
-        custom_metadata["description"] = ia_description
-
-        try:
-            async with IAClient(
-                self._config.ia.s3_access_key,
-                self._config.ia.s3_secret_key,
-                https_proxy=https_proxy if self._config.ia.use_proxy else None,
-                multipart_chunksize=1024**2 * 256,  # 256MB
-            ) as ia:
-                # verify, if all files already exist on ia then skip
-                badlist, _ = await ia.verify_bucket(
-                    bucket=identifier,
-                    md5_dict={k: v["md5"] for k, v in hash_dict.items()},
-                    timeout=1,
-                )
-
-                if not badlist:
-                    self._logger.info(f"Bucket '{
-                            identifier}' already exists on IA, skipping upload")
-                    return True
-
-                # Upload using pre-allocated identifier
-                await ia.create_bucket(
-                    bucket=identifier,
-                    filepaths=filepath_list,
-                    meta_mediatype="software",
-                    meta_title=task["meta"]["description"],
-                    meta_description=ia_description,
-                    meta_collection=self._config.ia.collection,
-                    custom_metadata=custom_metadata,
-                    multipart=os.path.getsize(main_filepath) > 1024**2 * 256,
-                )
-
-        except Exception as e:
-            traceback.print_exc()
-            self._logger.warning(
-                f"Upload to IA possibly unsuccessful: {e}, proceed anyway."
-            )
-
-        self._logger.info(f"Upload '{identifier}' to IA finished.")
-        return True
-
-    async def _cleanup_files(
-        self, filepath_list: list[str], working_dir: str | None
     ) -> None:
-        """Clean up downloaded files and working directory."""
-        if filepath_list:
-            await asyncio.to_thread(utils.remove_files, filepath_list)
-        if working_dir:
-            await asyncio.to_thread(utils.rm_dir, working_dir)
+        paths = await self._download(item, working_dir)
+        if self._shutdown.is_set():
+            raise ArchiverError("Shutdown received.")
 
-    # DB Tools
-    ##
+        main_path = paths[0]
+        await self._check_zip(main_path)
+        checksums = await self._hash_files(paths)
+        await self._upload(item, paths, identifier, checksums)
 
-    async def _create_pending_archive_entry(self, task: QueueItem) -> str | None:
-        """
-        Create archive entry with PENDING state and return unique identifier.
-        If entry exists (matching meta), change state to PENDING and return identifier
-        """
-
-        filename = self._extract_filename(task["download"]["url"])
-        if not filename:
-            raise Exception(
-                f"Can't extract filename from url {task["download"]["url"]}"
-            )
-
-        # Generate unique identifier
-        random_suffix = "".join(
-            random.choices(string.ascii_lowercase + string.digits, k=8)
-        )
-        identifier = f"{self._config.ia.bucket_prefix}{
-            filename}_{random_suffix}"
-
-        def _create_archive() -> str:
-            with db_session():
-                meta = DriverMeta.get(downloadId=task["meta"]["downloadId"])
-                if not meta:
-                    utils.log_error_and_raise(
-                        self._logger,
-                        f"Meta not found for downloadId: "
-                        f"'{task['meta']['downloadId']}'",
-                    )
-
-                attempted_at = datetime.now()
-                existing_ar = ArchiveEntry.get(meta=meta.id)
-                if existing_ar:
-                    existing_ar.verificationState = VerificationState.PENDING
-                    existing_ar.lastAttemptAt = attempted_at
-                    return existing_ar.identifier
-                else:
-                    ArchiveEntry(
-                        identifier=identifier,
-                        meta=meta,
-                        verificationState=VerificationState.PENDING,
-                        lastAttemptAt=attempted_at,
-                    )
-                    return identifier
-
-        result = await asyncio.to_thread(_create_archive)
-        if result:
-            self._logger.info(f"Mark archive entry pending: '{identifier}'")
-            return result
-        else:
-            utils.log_error_and_raise(
-                self._logger, "Failed to create unique identifier for task"
-            )
-
-    async def _update_db_on_complete(
-        self,
-        identifier: str,
-        main_filepath: str,
-        main_checksum_d: dict[str, str],
-    ) -> None:
-        """Update archive entry to complete with file checksums."""
-
-        def _db_update() -> None:
-            with db_session():
-                # Get or create file checksum entry
-                file_entry = FileChecksum.get(md5=main_checksum_d["md5"])
-                if not file_entry:
-                    file_entry = FileChecksum.from_hash_dict(
-                        main_filepath, main_checksum_d
-                    )
-                this_filename = os.path.basename(main_filepath)
-                if this_filename not in file_entry.filenames:
-                    file_entry.filenames.append(this_filename)
-
-                # Update archive entry
-                archive_entry = ArchiveEntry.get(identifier=identifier)
-                if archive_entry:
-                    archive_entry.file = file_entry
-                    archive_entry.verificationState = VerificationState.NOT_VERIFIED
-                    archive_entry.lastAttemptAt = None
-                else:
-                    self._logger.error(f"Archive entry {
-                            identifier} not found during completion")
-
-        await asyncio.to_thread(_db_update)
+        main_checksums = checksums[os.path.basename(main_path)]
+        await asyncio.to_thread(db.mark_uploaded, identifier, main_path, main_checksums)
         self._logger.info(f"ArchiveEntry '{identifier}' updated in db.")
 
-    async def _mark_archive_incomplete(self, identifier: str) -> None:
-        """Mark archive entry as incomplete on failure."""
-
-        def _db_update() -> None:
-            with db_session():
-                archive_entry = ArchiveEntry.get(identifier=identifier)
-                if archive_entry:
-                    archive_entry.verificationState = VerificationState.INCOMPLETE
-
-        await asyncio.to_thread(_db_update)
-        self._logger.info(f"ArchiveEntry '{identifier}' marked as incomplete.")
-
-    # Other Tools
+    # Steps
     ##
 
-    def _extract_filename(self, url: str) -> str | None:
-        """Extract filename from URL."""
-        match = re.search(r"/([^/?#]+?)(?:\?.*)?$", url)
-        if not match:
-            self._logger.warning(f"Unable to determine filename from url {url}")
-            return None
-        return match.group(1)
+    async def _reserve_archive_entry(self, item: QueueItem) -> str:
+        """Mark the item's entry PENDING, giving it a new unique identifier if it has none."""
+        filename = _filename_from_url(item["download"]["url"])
+        if not filename:
+            raise ArchiverError(
+                f"Can't extract filename from url {item['download']['url']}"
+            )
+        suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+        new_identifier = f"{self._config.ia.bucket_prefix}{filename}_{suffix}"
 
-    def _create_working_dir(self) -> str:
-        """Create and return working directory path."""
-        working_dir = os.path.join(
-            self._config.global_.download_dir,
-            "".join(random.choices(string.ascii_lowercase, k=6)),
+        identifier = await asyncio.to_thread(
+            db.reserve_archive_entry, item["meta"]["downloadId"], new_identifier
         )
-        os.mkdir(working_dir)
-        return working_dir
+        self._logger.info(f"Mark archive entry pending: '{identifier}'")
+        return identifier
+
+    async def _download(self, item: QueueItem, working_dir: str) -> list[str]:
+        """Download the file, and its checksum file if there is one; the main file comes first."""
+        download = item["download"]
+        proxy = self._config.global_.https_proxy
+        cookies = download.get("cookies")
+
+        if not await is_link_alive(download["url"], proxy=proxy, cookies=cookies):
+            raise DownloadError(f"Download link {download['url']} expired, skipping.")
+
+        main_path = await run_until_shutdown(
+            AsyncChunkDownloader(
+                download["url"],
+                working_dir,
+                num_chunks=self._config.downloader.num_chunks,
+                proxy=proxy,
+                cookies=cookies,
+            ).download(),
+            self._shutdown,
+        )
+        if not main_path:
+            raise DownloadError("Download interrupted by shutdown.")
+        paths = [main_path]
+
+        if download["checksumUrl"]:
+            checksum_path = await self._download_checksum_file(
+                download["checksumUrl"], working_dir, proxy, cookies
+            )
+            if checksum_path:
+                paths.append(checksum_path)
+        return paths
+
+    async def _download_checksum_file(
+        self,
+        url: str,
+        working_dir: str,
+        proxy: str,
+        cookies: dict[str, str] | None,
+        attempts: int = 3,
+    ) -> str | None:
+        """The checksum file is nice to have: on failure, log it and carry on without."""
+        for attempt in range(1, attempts + 1):
+            try:
+                path = await run_until_shutdown(
+                    AsyncChunkDownloader(
+                        url, working_dir, proxy=proxy, cookies=cookies
+                    ).download(),
+                    self._shutdown,
+                )
+                if path:
+                    return path
+            except DownloadError as e:
+                self._logger.debug(
+                    f"Checksum download attempt {attempt} failed for {url}: {e}"
+                )
+        self._logger.warning(
+            f"Checksum file {url} failed after {attempts} attempts. Skipping."
+        )
+        return None
+
+    async def _check_zip(self, path: str) -> None:
+        """Raise if a zip file is corrupt; other files can't be checked before upload."""
+        self._logger.info(f"Generate checksum for {path}")
+        if not path.endswith(".zip"):
+            return
+        if not await zip_crc_ok(path):
+            raise DownloadError(f"CRC checksum failed, {path} corrupted.")
+        self._logger.info(f"CRC checksum passed. '{os.path.basename(path)}' is good.")
+
+    async def _hash_files(self, paths: list[str]) -> dict[str, dict[str, str]]:
+        """{filename: {algorithm: hex digest}} for each file."""
+        digests = await asyncio.gather(
+            *(asyncio.to_thread(hash_file, path, HASH_ALGORITHMS) for path in paths)
+        )
+        return {
+            os.path.basename(path): d for path, d in zip(paths, digests, strict=True)
+        }
+
+    async def _upload(
+        self,
+        item: QueueItem,
+        paths: list[str],
+        identifier: str,
+        checksums: dict[str, dict[str, str]],
+    ) -> None:
+        """
+        Upload the files to the item `identifier`, unless it already holds them.
+
+        Upload errors are logged, not raised: the item often arrives intact
+        anyway (e.g. when only deleting the placeholder failed), and the
+        verifier checks what actually arrived and sends the entry back for a
+        retry if something is missing.
+        """
+        self._logger.info(f"Start uploading '{identifier}' to IA.")
+        main_path = paths[0]
+        main_filename = os.path.basename(main_path)
+
+        description = self._config.ia.common_description
+        if main_filename.endswith(".zip"):
+            files_in_zip = await asyncio.to_thread(zip_list_files, main_path)
+            description += (
+                "<br><p><strong>Files</strong></p>"
+                + html_code_block("\n".join(files_in_zip))
+                + "<br><hr>"
+            )
+        metadata = item["meta"] | {
+            f"checksum-{algorithm}": digest
+            for algorithm, digest in checksums[main_filename].items()
+        }
+        metadata["description"] = description
+
+        try:
+            missing, _ = await self._ia.verify_bucket(
+                identifier, {name: c["md5"] for name, c in checksums.items()}, timeout=1
+            )
+            if not missing:
+                self._logger.info(
+                    f"Bucket '{identifier}' already exists on IA, skipping upload"
+                )
+                return
+
+            await self._ia.create_bucket(
+                bucket=identifier,
+                filepaths=paths,
+                meta_mediatype="software",
+                meta_title=item["meta"]["description"],
+                meta_description=description,
+                meta_collection=self._config.ia.collection,
+                custom_metadata=metadata,
+                multipart=os.path.getsize(main_path) > MULTIPART_UPLOAD_THRESHOLD,
+            )
+        except Exception as e:
+            self._logger.warning(
+                f"Upload to IA possibly unsuccessful: {e}, leaving it to the verifier."
+            )
+            return
+        self._logger.info(f"Upload '{identifier}' to IA finished.")
+
+
+def _filename_from_url(url: str) -> str | None:
+    """The last path segment of the URL, without any query string."""
+    match = re.search(r"/([^/?#]+?)(?:\?.*)?$", url)
+    return match.group(1) if match else None

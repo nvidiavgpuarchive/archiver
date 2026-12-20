@@ -9,9 +9,9 @@ from http.cookies import SimpleCookie
 from io import BufferedIOBase
 
 import pytest
+from helpers import find_free_port
 from ranged_handler import RangeRequestHandler
 
-import utils
 from downloader import AsyncChunkDownloader
 
 FILE_SIZES = [
@@ -80,7 +80,7 @@ def start_server(
     tempdir: str, ranged_support: bool = True, require_cookie: bool = False
 ) -> tuple[int, threading.Event, threading.Thread]:
     stop_event = threading.Event()
-    port = utils.find_free_port()
+    port = find_free_port()
     server_thread = threading.Thread(
         target=run_http_server,
         args=(tempdir, port, stop_event, ranged_support, require_cookie),
@@ -109,7 +109,6 @@ async def run_test(
             url, output_dir, num_chunks=8, cookies=cookies
         )
         output_file = await downloader.download()
-        await downloader.close()
 
         files = [
             f

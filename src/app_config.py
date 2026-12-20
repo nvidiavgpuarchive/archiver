@@ -1,3 +1,5 @@
+"""Reads config/config.yaml (see config.example/config.yaml) into typed, read-only settings."""
+
 from dataclasses import dataclass
 from functools import lru_cache
 from os import PathLike
@@ -5,7 +7,7 @@ from typing import Any
 
 import yaml
 
-from utils import proj_path
+from utils.files import proj_path
 
 
 @dataclass(frozen=True)

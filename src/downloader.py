@@ -1,292 +1,217 @@
-# downloader accepts things and download them
+"""
+Downloads one file over HTTP, in parallel byte-range chunks when the server
+supports it and the file is large enough, resuming each chunk after errors.
+
+    path = await AsyncChunkDownloader(url, output_dir, cookies=cookies).download()
+
+Each instance downloads one file once.
+"""
+
 import asyncio
 import os
 import pathlib
 import re
 import ssl
 import urllib.parse
-from typing import Any
+from collections.abc import Mapping
 
 import aiofiles
 import aiohttp
 
-import utils
+from errors import DownloadError
 from logger import get_logger
+from utils.aio import gather_or_cancel
+from utils.files import byte_ranges, free_space, remove_files, sanitize_filename
+from utils.formatting import format_size
 
 _logger = get_logger(__name__)
 
+# Files up to this size are downloaded in one piece even if ranges are supported.
+CHUNKING_THRESHOLD = 128 * 1024**2
+READ_SIZE = 64 * 1024
+
 
 class AsyncChunkDownloader:
-    """
-    Aynchronous downloader, that supports chunk based downloads and auto resume
-    within each chunk if error happens
-    Each downloader instance is responsible for one download tasks and
-    should be deleted once download is done or failed.
-    Mulitple downloader can run at the same time.
-
-    async with AsyncChunkDownloader(
-        url, output_dir, cookies={"name": "value"}
-    ) as downloader:
-        path = await downloader.download()
-
-    For simplicity's sake, each chunk is downloaded using its own session.
-    """
-
-    global_bytes_downloaded = 0
+    total_bytes_downloaded = 0  # across all downloaders, for the speed display
 
     def __init__(
         self,
         url: str,
         output_dir: str,
         num_chunks: int = 32,
-        proxy: str | None = None,
-        cookies: Any = None,
+        proxy: str | None = None,  # http(s)://user:pass@host:port
+        cookies: dict[str, str] | None = None,
     ) -> None:
         self._url = url
         self._output_dir = output_dir
-        if not os.path.isdir(self._output_dir):
-            os.makedirs(self._output_dir)
+        os.makedirs(output_dir, exist_ok=True)
         self._num_chunks = num_chunks
-        self._proxy = proxy  # https://user:pass@proxyserver:port
+        self._proxy = proxy
         self._cookies = cookies
 
-        self._state = "uninitialised"  # fetching_metadata, downloading, done
-        self._total_bytes = 0  # filled by fetch metadata
-        self._support_range = False  # filled by fetch matadata
-        self._filename = None  # filled by fetch matadata
+        self._started = False
+        # Filled in by _fetch_file_metadata():
+        self._total_bytes = 0
+        self._supports_range = False
+        self._filename = ""
 
     async def download(self) -> str:
-        """
-        start downloading, returns final filepath if completed
-        return "" if failed
-        """
-        if not self._state == "uninitialised":
-            utils.log_error_and_raise(_logger, "Downloader reuse forbidden.")
+        """Download the file and return its path. Raises DownloadError on failure."""
+        if self._started:
+            raise DownloadError("Downloader reuse forbidden.")
+        self._started = True
 
         await self._fetch_file_metadata()
-        if not utils.get_free_space(self._output_dir) >= self._total_bytes * 2:
-            utils.log_error_and_raise(
-                _logger, f"Not enough free space in {self._output_dir}."
-            )
+        final_path = os.path.join(self._output_dir, self._filename)
+
+        # Chunks and the merged file exist side by side, so twice the size is needed.
+        if free_space(self._output_dir) < self._total_bytes * 2:
+            raise DownloadError(f"Not enough free space in {self._output_dir}.")
+
         if self._total_bytes == 0:
             _logger.warning(f"{self._filename} length is 0!")
-            final_path = os.path.join(self._output_dir, self._filename)
             pathlib.Path(final_path).touch()
             return final_path
 
-        self._state = "downloading"
-        if (
-            not self._support_range or self._total_bytes <= (1024**2) * 128
-        ):  # basic downloading, no point to use chunks for file <= 128MB
+        if not self._supports_range or self._total_bytes <= CHUNKING_THRESHOLD:
             _logger.debug(
-                f"File {self._filename} does not support multipart downloading or is "
-                f"too small."
+                f"File {self._filename} does not support multipart downloading or is too small."
             )
             _logger.info(
-                f"Downloading '{self._filename}' with one chunk, total size "
-                f"{utils.human_readable_size_str(self._total_bytes)} "
+                f"Downloading '{self._filename}' with one chunk, "
+                f"total size {format_size(self._total_bytes)} "
             )
-            self._num_chunks = 1
-            final_path = await self._basic_download()
-            return final_path
-        else:  # chunked downloading
-            chunks = utils.divide_into_chunks(self._total_bytes, self._num_chunks)
-            _logger.info(
-                f"Downloading '{self._filename}' with {self._num_chunks} chunks,"
-                f" total size {utils.human_readable_size_str(self._total_bytes)} "
+            return await self._download_whole(final_path)
+
+        _logger.info(
+            f"Downloading '{self._filename}' with {self._num_chunks} chunks, "
+            f"total size {format_size(self._total_bytes)} "
+        )
+        ranges = byte_ranges(self._total_bytes, self._num_chunks)
+        chunk_paths = await gather_or_cancel(
+            *(
+                self._download_chunk(start, end, i)
+                for i, (start, end) in enumerate(ranges)
+            )
+        )
+
+        downloaded = sum(os.path.getsize(p) for p in chunk_paths)
+        if downloaded != self._total_bytes:
+            await asyncio.to_thread(remove_files, chunk_paths)
+            raise DownloadError(
+                f"Final size verification error. Expect {self._total_bytes} bytes, "
+                f"got {downloaded} bytes"
             )
 
-            download_tasks = [
-                self._chunk_download(start, end, idx)
-                for idx, (start, end) in enumerate(chunks)
-            ]
-            chunk_filelist = await asyncio.gather(*download_tasks)
-
-            for chunk in chunk_filelist:
-                if not os.path.exists(chunk):
-                    await asyncio.to_thread(utils.remove_files, chunk_filelist)
-                    _logger.error(f"{chunk} not found.")
-                    raise Exception("Chunks incomplete.")
-
-            chunk_total_size = sum(os.path.getsize(f) for f in chunk_filelist)
-            if chunk_total_size != self._total_bytes:
-                await asyncio.to_thread(utils.remove_files, chunk_filelist)
-                _logger.error(
-                    f"Final size verification error. Expect {self._total_bytes} bytes, "
-                    f"got {chunk_total_size} bytes"
-                )
-                raise Exception("Size mismatch.")
-
-            final_path = await asyncio.to_thread(self._merge_chunks, chunk_filelist)
-            self._state = "done"
-            _logger.info(f"Done with {final_path}")
-
-            return final_path
-
-    async def _is_url_supports_range(self, attempts: int = 3) -> bool:
-        last_exception = None
-        for _ in range(attempts):
-            try:
-                async with aiohttp.ClientSession(cookies=self._cookies) as session:
-                    async with session.head(self._url, proxy=self._proxy) as resp:
-                        if resp.headers.get("Accept-Ranges", "") == "bytes":
-                            return True
-            except Exception as e:
-                _logger.debug(f"Head request error with {str(e)}, retrying.")
-                last_exception = e
-                continue
-        else:
-            _logger.warning(
-                "Check if url supports range failed after 3 attempts, assume false."
-            )
-            _logger.warning(f"Last exception: {last_exception}")
-            return False
-
-        headers = {"Range": "bytes=0-99"}
-        async with aiohttp.ClientSession(cookies=self._cookies) as session:
-            async with session.get(
-                self._url, headers=headers, proxy=self._proxy
-            ) as resp:
-                if resp.status not in (200, 206):
-                    return False
-                total = 0
-                async for chunk in resp.content.iter_chunked(n=64):
-                    total += len(chunk)
-                    if total > 100:
-                        return False
-                return total == 100
-
-    async def close(self) -> None:
-        pass
+        await asyncio.to_thread(self._merge_chunks, chunk_paths, final_path)
+        _logger.info(f"Done with {final_path}")
+        return final_path
 
     async def _fetch_file_metadata(self, attempts: int = 3) -> None:
-        """
-        HEAD request to determine total file size and range support.
-        Populates internal metadata.
-        """
-        self._state = "fetching_metadata"
-
-        last_exception = None
+        """Find the file's size and name with a HEAD request, and whether ranges work."""
+        last_error: Exception | None = None
         for _ in range(attempts):
             try:
                 async with aiohttp.ClientSession(cookies=self._cookies) as session:
                     async with session.head(self._url, proxy=self._proxy) as resp:
                         if resp.status >= 400:
-                            utils.log_error_and_raise(
-                                _logger,
-                                f"Failed to fetch file metadata for "
-                                f"{self._url}: {resp.status}",
+                            raise DownloadError(
+                                f"Failed to fetch file metadata for {self._url}: {resp.status}"
                             )
-
                         content_length = resp.headers.get("content-length")
                         if content_length is None:
-                            utils.log_error_and_raise(
-                                _logger,
-                                f"Failed to fetch content length for "
-                                f""
-                                f"{self._url}",
+                            raise DownloadError(
+                                f"Failed to fetch content length for {self._url}"
                             )
                         self._total_bytes = int(content_length)
-
-                        # get filename if avail
-                        filename = None
-                        content_disp = resp.headers.get("Content-Disposition", "")
-                        if "filename" in content_disp:
-                            match = re.search(
-                                r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)',
-                                content_disp,
-                            )
-                            if match:
-                                filename = match.group(1)
-                        if not filename:
-                            path = urllib.parse.urlparse(self._url).path
-                            filename = os.path.basename(path)
-                        self._filename = utils.sanitize_filename(filename)
+                        self._filename = sanitize_filename(
+                            self._filename_from_headers(resp.headers)
+                        )
                         break
             except Exception as e:
-                _logger.debug(
-                    f"Fetching metadata failed with error {str(e)}, retrying."
-                )
-                last_exception = e
-                continue
+                _logger.debug(f"Fetching metadata failed with error {e}, retrying.")
+                last_error = e
         else:
-            utils.log_error_and_raise(
-                _logger,
-                f"Unable to fetch metadata for url {self._url}, last excep"
-                f"tino was : str{last_exception}",
+            raise DownloadError(
+                f"Unable to fetch metadata for url {self._url}, last exception: {last_error}"
             )
 
-        self._support_range = await self._is_url_supports_range()
+        self._supports_range = await self._server_supports_range()
 
-    async def _basic_download(self, attempts: int = 3) -> str | None:
-        """
-        Download the whole file in series . If error occurs, startover.
-        Returns one single file, which is final.
-        """
+    def _filename_from_headers(self, headers: Mapping[str, str]) -> str:
+        """The name from Content-Disposition, else the last part of the URL path."""
+        content_disposition = headers.get("Content-Disposition", "")
+        match = re.search(
+            r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)', content_disposition
+        )
+        if match:
+            return match.group(1)
+        return os.path.basename(urllib.parse.urlparse(self._url).path)
 
-        final_filepath = os.path.join(self._output_dir, self._filename)
+    async def _server_supports_range(self, attempts: int = 3) -> bool:
+        """Whether a HEAD request advertises `Accept-Ranges: bytes`."""
+        last_error: Exception | None = None
         for _ in range(attempts):
             try:
-                bytes_downloaded = 0
+                async with aiohttp.ClientSession(cookies=self._cookies) as session:
+                    async with session.head(self._url, proxy=self._proxy) as resp:
+                        return resp.headers.get("Accept-Ranges", "") == "bytes"
+            except Exception as e:
+                _logger.debug(f"Head request error with {e}, retrying.")
+                last_error = e
+        _logger.warning(
+            f"Checking range support failed after {attempts} attempts, assuming none. "
+            f"Last exception: {last_error}"
+        )
+        return False
+
+    async def _download_whole(self, path: str, attempts: int = 3) -> str:
+        """Download the file in one request, starting over on errors."""
+        for _ in range(attempts):
+            try:
+                received = 0
                 async with aiohttp.ClientSession(cookies=self._cookies) as session:
                     async with session.get(self._url, proxy=self._proxy) as resp:
                         resp.raise_for_status()
-                        async with aiofiles.open(final_filepath, "wb") as f:
-                            async for piece in resp.content.iter_chunked(n=1024 * 64):
+                        async with aiofiles.open(path, "wb") as f:
+                            async for piece in resp.content.iter_chunked(READ_SIZE):
                                 await f.write(piece)
-                                bytes_downloaded += len(piece)
-                                AsyncChunkDownloader.global_bytes_downloaded += len(
+                                received += len(piece)
+                                AsyncChunkDownloader.total_bytes_downloaded += len(
                                     piece
                                 )
-                if bytes_downloaded != self._total_bytes:
-                    utils.log_error_and_raise(
-                        _logger,
+                if received != self._total_bytes:
+                    raise DownloadError(
                         f"Basic download size verification error, "
-                        f"expect {self._total_bytes}, "
-                        f"got {bytes_downloaded}.",
+                        f"expect {self._total_bytes}, got {received}."
                     )
-                return final_filepath
+                return path
             except Exception as e:
-                _logger.warning(f"Download error: {str(e)}, try again.")
-        else:
-            if os.path.exists(final_filepath):
-                os.remove(final_filepath)  # clean up if failed
-            utils.log_error_and_raise(_logger, f"Failed to download {final_filepath}")
-            return None
+                _logger.warning(f"Download error: {e}, try again.")
 
-    async def _chunk_download(
-        self, start: int, end: int, part_index: int, attempts: int = 5
-    ) -> str | None:
+        remove_files([path])
+        raise DownloadError(f"Failed to download {path}")
+
+    async def _download_chunk(
+        self, start: int, end: int, index: int, attempts: int = 5
+    ) -> str:
         """
-        Advanced, download one chunk only. If any error occurs, simply resume from the last
-        success byte downloaded.
-        Fail after 3 consecutive times of no bytes received. (Meaning retry - no bytes received -
-        retry)
+        Download bytes [start, end) to their own chunk file and return its path.
 
-        In http header, start and end is inclusive, and start from 0. Meaning if we want to
-        download the first byte,
-        we do bytes = 0-0
-        For this method, by python convention we start from 0 inclusive and end non inclusive. So
-        to download first byte
-        we do start = 0, end = 1
+        After an error the download resumes from the last byte received. It
+        gives up after `attempts` consecutive tries that receive nothing,
+        waiting 1, 2, 4, ... seconds between them.
         """
+        chunk_path = os.path.join(self._output_dir, f"{self._filename}.{index}.chunk")
+        received = 0
+        received_at_last_try = 0
+        last_error: Exception | None = None
 
-        chunk_filepath = os.path.join(
-            self._output_dir, f"{self._filename}.{part_index}.chunk"
-        )
-        chunk_bytes_downloaded = 0
-        chunk_bytes_last_downloaded = 0
-        last_exception = None
-
-        cons_fail = 0
-        while cons_fail < attempts:
-            current_start = start + chunk_bytes_downloaded
-            headers = {"Range": f"bytes={current_start}-{end - 1}"}
-
-            connector = aiohttp.TCPConnector(
-                force_close=True, enable_cleanup_closed=True
-            )
-
+        failures_without_progress = 0
+        while failures_without_progress < attempts:
+            # HTTP ranges are inclusive at both ends.
+            headers = {"Range": f"bytes={start + received}-{end - 1}"}
+            connector = aiohttp.TCPConnector(force_close=True)
             try:
                 async with aiohttp.ClientSession(
                     connector=connector, cookies=self._cookies
@@ -295,105 +220,61 @@ class AsyncChunkDownloader:
                         self._url, headers=headers, proxy=self._proxy
                     ) as resp:
                         if resp.status not in (200, 206):
-                            raise Exception(
+                            raise DownloadError(
                                 f"Chunk download failed with status {resp.status}, "
                                 f"headers: {headers}"
                             )
-
-                        async with aiofiles.open(chunk_filepath, "ab") as f:
-                            async for chunk in resp.content.iter_chunked(n=1024 * 64):
-                                await f.write(chunk)
-                                chunk_bytes_downloaded += len(chunk)
-                                AsyncChunkDownloader.global_bytes_downloaded += len(
-                                    chunk
+                        async with aiofiles.open(chunk_path, "ab") as f:
+                            async for piece in resp.content.iter_chunked(READ_SIZE):
+                                await f.write(piece)
+                                received += len(piece)
+                                AsyncChunkDownloader.total_bytes_downloaded += len(
+                                    piece
                                 )
-
-                # success → break
-                break
-
+                break  # finished
             except (
                 aiohttp.ClientConnectionError,
                 ConnectionResetError,
                 ssl.SSLError,
             ) as e:
-                _logger.debug(
-                    f"Chunk {part_index} connection error: {str(e)}, retrying..."
-                )
-                last_exception = e
-
+                _logger.debug(f"Chunk {index} connection error: {e}, retrying...")
+                last_error = e
             except Exception as e:
-                last_exception = e
-                _logger.debug(
-                    f"Chunk {part_index} download error: {str(e)}, retrying..."
-                )
+                _logger.debug(f"Chunk {index} download error: {e}, retrying...")
+                last_error = e
 
-            # Retry logic — exponential backoff if no progress
-            if chunk_bytes_last_downloaded == chunk_bytes_downloaded:
-                await asyncio.sleep(2**cons_fail)
-                cons_fail += 1
+            if received == received_at_last_try:
+                await asyncio.sleep(2**failures_without_progress)
+                failures_without_progress += 1
             else:
-                cons_fail = 0
-                chunk_bytes_last_downloaded = chunk_bytes_downloaded
-
+                failures_without_progress = 0
+                received_at_last_try = received
         else:
-            if os.path.exists(chunk_filepath):
-                os.remove(chunk_filepath)  # clean up if failed
-            utils.log_error_and_raise(
-                _logger,
-                f"After {attempts} attempts failed to download part "
-                f"{part_index} from {self._url}, "
-                f"last exception: {last_exception}",
-            )
-            return None
-
-        # Final verification
-        if chunk_bytes_downloaded != end - start:
-            utils.log_error_and_raise(
-                _logger,
-                f"Chunk download failed, expect {end - start} bytes, "
-                f"got {chunk_bytes_downloaded}"
-                f" bytes",
+            remove_files([chunk_path])
+            raise DownloadError(
+                f"After {attempts} attempts failed to download part {index} from "
+                f"{self._url}, last exception: {last_error}"
             )
 
+        if received != end - start:
+            raise DownloadError(
+                f"Chunk download failed, expect {end - start} bytes, got {received} bytes"
+            )
         _logger.debug(
-            f"Chunk {part_index} downloaded to {chunk_filepath}, "
-            f"size {utils.human_readable_size_str(chunk_bytes_downloaded)}"
+            f"Chunk {index} downloaded to {chunk_path}, size {format_size(received)}"
         )
-        return chunk_filepath
+        return chunk_path
 
-    def _merge_chunks(self, chunk_filelist: list[str]) -> str:
-        """
-        await asycncio.to_thread(self._merge_chunks)
-        returns merged path
-        """
-        final_path = os.path.join(self._output_dir, self._filename)
+    def _merge_chunks(self, chunk_paths: list[str], final_path: str) -> None:
+        """Concatenate the chunk files into `final_path`, deleting each chunk after use."""
+        if len(chunk_paths) == 1:
+            os.rename(chunk_paths[0], final_path)
+            return
 
-        # if there's only one chunk, simply rename it
-        if len(chunk_filelist) == 1:
-            os.rename(chunk_filelist[0], final_path)
-            return final_path
-
-        self._state = "merging_chunks"
         _logger.debug(f"Start to merge {self._filename} into {final_path}")
-        with open(final_path, "wb") as outfile:
-            for chunk_file in chunk_filelist:
-                with open(chunk_file, "rb") as infile:
-                    while True:
-                        chunk = infile.read(1024 * 64)
-                        if not chunk:
-                            break
-                        outfile.write(chunk)
-                    os.remove(chunk_file)
-        return final_path
-
-    async def __aenter__(self) -> "AsyncChunkDownloader":
-        # Optionally, perform async setup here (if needed)
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: object,
-    ) -> None:
-        await self.close()
+        with open(final_path, "wb") as out:
+            for chunk_path in chunk_paths:
+                with open(chunk_path, "rb") as chunk:
+                    while piece := chunk.read(READ_SIZE):
+                        out.write(piece)
+                os.remove(chunk_path)

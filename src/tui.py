@@ -1,228 +1,191 @@
-# rich interface logic and global ui elements are placed here
+"""
+The live status display pinned to the bottom of the terminal during a sync:
+
+    Running ━━━━━━━━━━━━━━━━━━━━  1909/1910  ? 0  ✔ 1909  ✗ 1
+    ⬇ 12.3 megabytes/s ⬆ 4.5 megabytes/s | Threads 9 Coroutines 42 Mem 210.3 MB
+
+A background thread refreshes the numbers once a second, reading the
+database directly; the speeds are computed from the downloader's and
+uploader's byte counters whenever Rich redraws.
+"""
+
 import asyncio
+import gc
+import os
 import threading
 import time
+import types
 from collections.abc import Callable
 
-from pony.orm import db_session
+import psutil
 from rich.live import Live
 from rich.progress import BarColumn, Progress, ProgressColumn, Task, TextColumn
 from rich.table import Table
 from rich.text import Text
 
 import db
-import utils
 from db import VerificationState
 from downloader import AsyncChunkDownloader
 from ia_client import IAClient
 from logger import get_logger
+from utils.formatting import format_size
 
 
-class CounterColumn(ProgressColumn):
-    def __init__(
-        self,
-        get_value: Callable[[], int],
-        label: str,
-        color: str,
-        bytes_conv: bool = False,
-    ) -> None:
-        super().__init__()
-        self.get_value = get_value  # a callable that returns the current count
-        self.label = label
-        self.color = color
-        self.bytes_conv = bytes_conv
-
-    def render(self, task: Task) -> Text:
-        count = self.get_value()
-        if self.bytes_conv:
-            count = utils.human_readable_size_str(count, long=False)
-        return Text(f"{self.label} {count}", style=self.color)
-
-
-class VarTextColumn(ProgressColumn):
-    def __init__(self, init_text: str, color: str) -> None:
-        super().__init__()
-        self.text = init_text
-        self.color = color
-
-    def render(self, task: Task) -> Text:
-        return Text(self.text, style=self.color)
-
-    def update(self, text: str, color: str) -> None:
-        self.text = text
-        self.color = color
-
-
-class SpeedColumnBase(ProgressColumn):
-    def __init__(self, get_value: Callable[[], int], icon: str, color: str) -> None:
-        super().__init__()
-        self.get_value = get_value  # callable that returns current total bytes
-        self.icon = icon
-        self.color = color
-        self._last_time = None
-        self._last_bytes = None
-        self._last_speed = 0.0
-
-    def render(self, task: Task) -> Text:
-        current_time = time.time()
-        total_bytes = self.get_value()
-
-        if self._last_time is None:
-            self._last_time = current_time
-            self._last_bytes = total_bytes
-            speed = 0.0
-        else:
-            elapsed = current_time - self._last_time
-            bytes_diff = total_bytes - self._last_bytes
-            if elapsed > 0.5:
-                speed = bytes_diff / elapsed
-                self._last_time = current_time
-                self._last_bytes = total_bytes
-                self._last_speed = speed
-            else:
-                speed = self._last_speed
-
-        speed_str = f"{utils.human_readable_size_str(int(speed), long=True)}/s"
-        return Text(f"{self.icon} {speed_str}", style=self.color)
-
-
-class AppTUI:
+class TerminalUI:
     def __init__(self) -> None:
-        self.complete_counter = utils.AsyncCounter()
-        self.incomplete_counter = utils.AsyncCounter()
-        self.not_verified_counter = utils.AsyncCounter()
-
-        self._indicator_column = VarTextColumn("Running", "green")
-        self._progress_bar = self._init_upper_progress_bar()
-        self._status_bar = self._init_lower_status_bar()
-        self._live_display = Live(
-            self._live_display_render(), refresh_per_second=10, transient=True
-        )
-
-        self._progress_bar_task = self._progress_bar.add_task(
-            "Processing", total=0, start=False
-        )
-        self._status_bar_task = self._status_bar.add_task(
-            "Status", total=0, start=False
-        )
-
         self._logger = get_logger("ui worker")
-        self._shutdown: asyncio.Event | None = None
-        self._thread: threading.Thread | None = None
+        self._status_column = _TextColumn("Running", "green")
+        self._stats = _Stats()
 
-    ## Init UI Elements
-    ##
-
-    def _init_upper_progress_bar(self) -> Progress:
-        complete_column = CounterColumn(
-            self.complete_counter.get_value, label="✔", color="bright_green"
-        )
-        incomplete_column = CounterColumn(
-            self.incomplete_counter.get_value, label="✗", color="bright_red"
-        )
-        not_verified_column = CounterColumn(
-            self.not_verified_counter.get_value, label="?", color="bright_yellow"
-        )
-
-        # upper progress bar
-        return Progress(
-            self._indicator_column,
+        self._progress_bar = Progress(
+            self._status_column,
             BarColumn(),
             TextColumn("{task.completed}/{task.total}"),
-            not_verified_column,
-            complete_column,
-            incomplete_column,
+            _ValueColumn(lambda: self._stats.not_verified, "?", "bright_yellow"),
+            _ValueColumn(lambda: self._stats.complete, "✔", "bright_green"),
+            _ValueColumn(lambda: self._stats.incomplete, "✗", "bright_red"),
             refresh_per_second=10,
             transient=True,
         )
-
-    def _init_lower_status_bar(self) -> Progress:
-        coroutines_column = CounterColumn(
-            utils.count_active_coroutines, label="Coroutines", color="cyan"
-        )
-        threads_column = CounterColumn(
-            threading.active_count, label="Threads", color="yellow"
-        )
-        mem_column = CounterColumn(
-            utils.get_memory_usage, label="Mem", color="magenta", bytes_conv=True
-        )
-        download_speed_column = SpeedColumnBase(
-            get_value=lambda: AsyncChunkDownloader.global_bytes_downloaded,
-            icon="⬇",
-            color="green",
-        )
-        upload_speed_column = SpeedColumnBase(
-            get_value=lambda: IAClient.global_bytes_uploaded, icon="⬆", color="blue"
-        )
-        return Progress(
-            download_speed_column,
-            upload_speed_column,
+        self._status_bar = Progress(
+            _SpeedColumn(
+                lambda: AsyncChunkDownloader.total_bytes_downloaded, "⬇", "green"
+            ),
+            _SpeedColumn(lambda: IAClient.total_bytes_uploaded, "⬆", "blue"),
             TextColumn("[bold]|[/bold]"),
-            threads_column,
-            coroutines_column,
-            mem_column,
+            _ValueColumn(threading.active_count, "Threads", "yellow"),
+            _ValueColumn(lambda: self._stats.coroutines, "Coroutines", "cyan"),
+            _ValueColumn(
+                lambda: format_size(self._stats.memory, long=False), "Mem", "magenta"
+            ),
         )
+        self._progress_task = self._progress_bar.add_task(
+            "Processing", total=0, start=False
+        )
+        self._status_task = self._status_bar.add_task("Status", total=0, start=False)
 
-    def _live_display_render(self) -> Table:
-        table = Table.grid(padding=(0, 1))
-        # Add a separator row at the top (using dashes, adjust width as needed)
-        separator = Text("")
-        table.add_row(separator)
-        table.add_row(self._progress_bar)
-        table.add_row(self._status_bar)
-        return table
+        layout = Table.grid(padding=(0, 1))
+        layout.add_row(Text(""))
+        layout.add_row(self._progress_bar)
+        layout.add_row(self._status_bar)
+        self._live_display = Live(layout, refresh_per_second=10, transient=True)
 
-    ## Lifetime Control
-    ##
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._refresh_every_second, daemon=True)
 
-    async def start(self) -> "AppTUI":
+    async def start(self) -> "TerminalUI":
         self._live_display.start()
-
-        self._shutdown = asyncio.Event()
-        self._thread = utils.run_async_in_thread(self._run())
+        self._thread.start()
         self._logger.info("UI Worker started.")
         return self
 
     async def stop(self) -> None:
-        if self._thread and self._thread.is_alive():
-            self._shutdown.set()
+        self._stop.set()
+        if self._thread.is_alive():
             await asyncio.to_thread(self._thread.join)
-
         self._progress_bar.stop()
         self._status_bar.stop()
         self._live_display.stop()
         self._logger.info("UI Worker stopped.")
 
-    ## Actual UI Logic and exposed methods
-    ##
+    def set_status(self, text: str, color: str) -> None:
+        """Change the word at the left of the progress bar ("Running", "Stopping", ...)."""
+        self._status_column.update(text, color)
 
-    # this worker must be run in an seperate thread
-    async def _run(self) -> None:
-        progress_bar_started = False
-        while not self._shutdown.is_set():
-            await asyncio.sleep(1)
-            states_cnt = await asyncio.to_thread(db.get_states_count)
-
-            # update counters and progress
-            with db_session:
-                total_tasks = db.DriverMeta.select().count()
-
-            await self.complete_counter.set(states_cnt[VerificationState.COMPLETE])
-            await self.incomplete_counter.set(states_cnt[VerificationState.INCOMPLETE])
-            await self.not_verified_counter.set(
-                states_cnt[VerificationState.NOT_VERIFIED]
+    def _refresh_every_second(self) -> None:
+        started = False
+        while not self._stop.wait(1):
+            states = db.get_states_count()
+            total = db.get_meta_count()
+            self._stats = _Stats(
+                complete=states[VerificationState.COMPLETE],
+                incomplete=states[VerificationState.INCOMPLETE],
+                not_verified=states[VerificationState.NOT_VERIFIED],
+                coroutines=_count_coroutines(),
+                memory=psutil.Process(os.getpid()).memory_info().rss,
             )
-
-            if not progress_bar_started:
-                progress_bar_started = True
-                self._progress_bar.start_task(self._progress_bar_task)
-                self._status_bar.start_task(self._status_bar_task)
-
+            if not started:
+                self._progress_bar.start_task(self._progress_task)
+                self._status_bar.start_task(self._status_task)
+                started = True
             self._progress_bar.update(
-                self._progress_bar_task,
-                total=total_tasks,
-                completed=states_cnt[VerificationState.COMPLETE],
+                self._progress_task, total=total, completed=self._stats.complete
             )
 
-    def update_progress_bar_text_column(self, new_text: str, new_color: str) -> None:
-        self._indicator_column.update(new_text, new_color)
+
+class _Stats:
+    """A snapshot of the numbers shown; replaced as a whole so the display never sees a half-update."""
+
+    def __init__(
+        self,
+        complete: int = 0,
+        incomplete: int = 0,
+        not_verified: int = 0,
+        coroutines: int = 0,
+        memory: int = 0,
+    ) -> None:
+        self.complete = complete
+        self.incomplete = incomplete
+        self.not_verified = not_verified
+        self.coroutines = coroutines
+        self.memory = memory
+
+
+def _count_coroutines() -> int:
+    """Coroutine objects alive in the process (a scan of all objects, so call it rarely)."""
+    return sum(1 for obj in gc.get_objects() if isinstance(obj, types.CoroutineType))
+
+
+class _ValueColumn(ProgressColumn):
+    """Shows `label value`, reading the value when the display redraws."""
+
+    def __init__(self, get_value: Callable[[], object], label: str, color: str) -> None:
+        super().__init__()
+        self._get_value = get_value
+        self._label = label
+        self._color = color
+
+    def render(self, task: Task) -> Text:
+        return Text(f"{self._label} {self._get_value()}", style=self._color)
+
+
+class _TextColumn(ProgressColumn):
+    def __init__(self, text: str, color: str) -> None:
+        super().__init__()
+        self._text = text
+        self._color = color
+
+    def render(self, task: Task) -> Text:
+        return Text(self._text, style=self._color)
+
+    def update(self, text: str, color: str) -> None:
+        self._text = text
+        self._color = color
+
+
+class _SpeedColumn(ProgressColumn):
+    """Bytes per second of an ever-growing byte counter, averaged over at least half a second."""
+
+    def __init__(
+        self, get_total_bytes: Callable[[], int], icon: str, color: str
+    ) -> None:
+        super().__init__()
+        self._get_total_bytes = get_total_bytes
+        self._icon = icon
+        self._color = color
+        self._last_time: float | None = None
+        self._last_bytes = 0
+        self._speed = 0.0
+
+    def render(self, task: Task) -> Text:
+        now = time.time()
+        total_bytes = self._get_total_bytes()
+        if self._last_time is None:
+            self._last_time, self._last_bytes = now, total_bytes
+        elif now - self._last_time > 0.5:
+            self._speed = (total_bytes - self._last_bytes) / (now - self._last_time)
+            self._last_time, self._last_bytes = now, total_bytes
+        return Text(
+            f"{self._icon} {format_size(int(self._speed), long=True)}/s",
+            style=self._color,
+        )

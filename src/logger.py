@@ -1,74 +1,73 @@
+"""
+Logging for the whole program.
+
+Modules call get_logger("name") at import time; nothing is printed or written
+until main() calls setup_logging(), which sends INFO and above (DEBUG when the
+DEBUG environment variable is set) to the terminal through Rich, and a plain
+copy to config/lastlog.txt.
+"""
+
 import logging
 import os
 
-from rich.logging import RichHandler  # Raises ImportError if not installed
+from rich.logging import RichHandler
 
-import utils
+from utils.files import proj_path
+
+_ROOT_NAME = "archiver"
 
 
-class CenteredFormatter(logging.Formatter):
-    # Class variable to track the longest name length
-    longest_name_length = 14  # Initial default width
+def get_logger(name: str) -> logging.Logger:
+    return logging.getLogger(f"{_ROOT_NAME}.{name}")
 
-    def __init__(
-        self,
-        fmt: str | None = None,
-        datefmt: str | None = None,
-        style: str = "%",
-        initial_width: int = 14,
-    ) -> None:
-        super().__init__(fmt, datefmt, style)
-        # Set initial width if defined
-        CenteredFormatter.longest_name_length = initial_width
+
+def setup_logging() -> None:
+    root = logging.getLogger(_ROOT_NAME)
+    if root.handlers:  # already set up
+        return
+
+    level = logging.DEBUG if os.getenv("DEBUG") else logging.INFO
+    root.setLevel(level)
+    root.propagate = False
+
+    console = RichHandler(
+        show_time=True,
+        show_level=True,
+        show_path=False,
+        rich_tracebacks=True,
+        log_time_format="[%X]",
+    )
+    console.setLevel(level)
+    console.addFilter(_add_short_name)
+    console.setFormatter(_CenteredNameFormatter("[%(centered_name)s]  %(message)s"))
+    root.addHandler(console)
+
+    log_file = logging.FileHandler(proj_path("config/lastlog.txt"))
+    log_file.setLevel(logging.INFO)
+    log_file.addFilter(_add_short_name)
+    log_file.setFormatter(
+        logging.Formatter("[%(asctime)s][%(levelname)s][%(short_name)s] %(message)s")
+    )
+    root.addHandler(log_file)
+
+
+def _add_short_name(record: logging.LogRecord) -> bool:
+    """Give records a `short_name` without the 'archiver.' prefix, for display."""
+    record.short_name = record.name.removeprefix(f"{_ROOT_NAME}.")
+    return True
+
+
+class _CenteredNameFormatter(logging.Formatter):
+    """
+    Centres the logger name in a column as wide as the longest name seen so
+    far, so that messages from different loggers line up.
+    """
+
+    def __init__(self, fmt: str) -> None:
+        super().__init__(fmt)
+        self._width = 14
 
     def format(self, record: logging.LogRecord) -> str:
-        # Update the class variable if a longer name is found
-        CenteredFormatter.longest_name_length = max(
-            CenteredFormatter.longest_name_length, len(record.name)
-        )
-
-        # Calculate the dynamic width based on the longest name + brackets
-        dynamic_width = CenteredFormatter.longest_name_length + 2
-
-        # Center the name within the dynamic width (subtract 2 for the brackets)
-        record.name = f"{record.name.center(dynamic_width - 2)}"
+        self._width = max(self._width, len(record.short_name))
+        record.centered_name = record.short_name.center(self._width)
         return super().format(record)
-
-
-def get_logger(name: str | None = None) -> logging.Logger:
-    """
-    Creates and returns a logger configured with RichHandler for rich output.
-    """
-    if name is None:
-        name = "Default"
-    logger = logging.getLogger(name)
-    log_level = logging.DEBUG if os.getenv("DEBUG") else logging.INFO
-    logger.setLevel(log_level)
-
-    if not logger.handlers:
-        # Create formatter that includes logger name
-        format_pattern = "[%(name)s]  %(message)s"
-        formatter = CenteredFormatter(format_pattern)
-
-        console_handler = RichHandler(
-            show_time=True,
-            show_level=True,
-            show_path=False,
-            rich_tracebacks=True,
-            log_time_format="[%X]",
-        )
-        console_handler.setFormatter(formatter)
-        console_handler.setLevel(log_level)
-        logger.addHandler(console_handler)
-
-        file_handler = logging.FileHandler(utils.proj_path("config/lastlog.txt"))
-        file_handler.setFormatter(
-            logging.Formatter("[%(asctime)s][%(levelname)s][%(name)s] %(message)s")
-        )
-        file_handler.setLevel(logging.INFO)
-        logger.addHandler(file_handler)
-
-        logger.propagate = False
-        logger.debug(f"Logger for '{name}' initialized with RichHandler.")
-
-    return logger

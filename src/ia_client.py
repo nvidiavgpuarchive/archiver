@@ -1,10 +1,24 @@
+"""
+Async client for the Internet Archive's S3-like upload API (IAS3) and its
+metadata API.
+
+    https://github.com/vmbrasseur/IAS3API
+    https://archive.org/developers/metadata-schema/index.html
+
+In IAS3 terms an Internet Archive *item* is a *bucket*. An item is created by
+uploading its first file with the item's metadata in x-archive-meta-* headers;
+this client uploads a throwaway placeholder file for that, then the real
+files, then deletes the placeholder. Large files can be uploaded in parts
+(multipart), which IA takes longer to process afterwards.
+"""
+
 import asyncio
 import math
 import os
 import random
 import re
 import tempfile
-import urllib
+import urllib.parse
 from collections.abc import AsyncIterator
 from typing import Any
 from xml.etree import ElementTree
@@ -13,270 +27,352 @@ import aiofiles
 import aiohttp
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-import utils
+from errors import UploadError
 from logger import get_logger
-from utils import proj_path
+from utils.files import byte_ranges, proj_path
 
 _logger = get_logger("ia uploader")
+
+S3_ENDPOINT = "https://s3.us.archive.org"
+METADATA_ENDPOINT = "https://archive.org/metadata"
+
+MEDIATYPES = ["texts", "etree", "audio", "movies", "software", "image", "data", "web"]
+
+# Files smaller than this are uploaded in one request even when multipart is on.
+MULTIPART_MIN_FILE_SIZE = 8 * 1024**2
+
+# Metadata keys that create_bucket() takes as parameters.
+_REQUIRED_METADATA_KEYS = [
+    "identifier",
+    "mediatype",
+    "title",
+    "description",
+    "collection",
+]
+
+
+def build_item_headers(
+    identifier: str,
+    mediatype: str,
+    title: str,
+    description: str,
+    collection: str,
+    total_bytes: int,
+    authorization: str,
+    custom_metadata: dict[str, Any] | None = None,
+    keep_old_version: bool = False,
+    delete_derived_files: bool = True,
+    skip_derive: bool = False,
+) -> dict[str, str]:
+    """
+    The headers for the request that creates an item.
+
+    custom_metadata adds x-archive-meta-<key> headers (keys may not contain
+    "_"); list values become numbered headers (x-archive-meta01-<key>, ...).
+    It may repeat a required key only with the same value.
+    """
+    if mediatype not in MEDIATYPES:
+        raise ValueError(f"'{mediatype}' not in '{MEDIATYPES}'")
+    if not (
+        5 <= len(identifier) <= 100
+        and re.fullmatch(r"[A-Za-z0-9._-]+", identifier)
+        and (identifier[0].isalpha() or identifier.isnumeric())
+    ):
+        raise ValueError(f"Invalid identifier '{identifier}'")
+
+    required = {
+        "identifier": identifier,
+        "mediatype": mediatype,
+        "title": title,
+        "description": description,
+        "collection": collection,
+    }
+    extra_metadata = {}
+    for key, value in (custom_metadata or {}).items():
+        if key not in _REQUIRED_METADATA_KEYS:
+            extra_metadata[key] = value
+        elif value != required[key]:
+            raise ValueError(
+                f"Custom metadata '{key}' = '{value}' contradicts the parameter value "
+                f"'{required[key]}'"
+            )
+
+    headers: dict[str, Any] = {
+        "x-archive-meta-mediatype": mediatype,
+        "x-archive-meta-title": _encode_header_value(title),
+        "x-archive-meta-description": _encode_header_value(description),
+        "x-archive-meta01-collection": collection,
+        "x-amz-auto-make-bucket": "1",
+        "x-archive-size-hint": total_bytes,
+        "x-archive-interactive-priority": 1,
+        "authorization": authorization,
+    }
+    if keep_old_version:
+        headers["x-archive-keep-old-version"] = 1
+    if delete_derived_files:
+        headers["x-archive-cascade-delete"] = 1
+    if skip_derive:
+        headers["x-archive-queue-derive"] = 1
+
+    for key, value in extra_metadata.items():
+        if isinstance(value, list):
+            for i, item in enumerate(value, start=1):
+                headers[f"x-archive-meta{i:02d}-{key}"] = item
+        else:
+            headers[f"x-archive-meta-{key}"] = value
+
+    return {k: str(v) for k, v in headers.items() if v is not None}
+
+
+def _encode_header_value(value: str) -> str:
+    """IA's way of sending non-ASCII text in a header: uri(<percent-encoded UTF-8>)."""
+    encoded = urllib.parse.quote(value.replace("\r", "").encode("utf-8"))
+    return f"uri({encoded})"
 
 
 class IAClient:
     """
-    Async implementation of the IAS3 and metadata protocol, multipart upload allowed.
-    S3 API is stateless, and mulitple clients are allowed to coexist.
-
-    https://archive.org/developers/metadata-schema/index.html
-    https://github.com/vmbrasseur/IAS3API#internet-archive-s3-api-documentation
-
-    To simply the client, only essential methods were
-
-    Predefined Metadata tags:
-    - title : str
-    - collection : str
-    - creator : str
-    - date [YYYY-MM-DD]
-    - description : str (html / css)
-    - notes: str
-    - identifier : str (required)
-
-    If multipart upload is enabled the verification may take a really long time to process.
-    Multipart upload is not recommend for files < 256 MB
-
-    https://www.alibabacloud.com/help/en/oss/user-guide/multipart-upload
-
-    All operations in the class is stateless.
+    Requests are stateless, so several clients can be used at once; clients
+    sharing an access key share a limit of 8 concurrent upload connections.
+    Leave the keys empty for read-only use (get_info, verify_bucket).
     """
 
-    _semaphore_cache: dict[str, asyncio.Semaphore] = {}
-    global_bytes_uploaded = 0
+    _connection_limits: dict[str, asyncio.Semaphore] = {}
+    total_bytes_uploaded = 0  # across all clients, for the speed display
 
     def __init__(
         self,
         access_key: str,
         secret_key: str,
         https_proxy: str | None = None,
-        # not larger than 256MB, adjust according to filesize
-        multipart_chunksize: int = 1024**2 * 16,
+        multipart_chunk_size: int = 16 * 1024**2,  # at most 256 MB
     ) -> None:
         self._access_key = access_key
         self._secret_key = secret_key
         self._proxy = https_proxy
-        self._mulitpart_chunksize = multipart_chunksize
+        self._multipart_chunk_size = multipart_chunk_size
 
-        if not self._access_key:
-            return
-        if access_key not in IAClient._semaphore_cache:
-            IAClient._semaphore_cache[access_key] = asyncio.Semaphore(8)
-        self._connection_semaphore = IAClient._semaphore_cache[access_key]
-
+        self._connection_limit = IAClient._connection_limits.setdefault(
+            access_key, asyncio.Semaphore(8)
+        )
+        self._authorization = f"LOW {access_key}:{secret_key}"
         self._default_headers = {
             "x-amz-auto-make-bucket": "1",
             "x-archive-interactive-priority": "1",
-            "authorization": f"LOW {self._access_key}:{self._secret_key}",
+            "authorization": self._authorization,
         }
 
-    @staticmethod
-    def safe_headers(header: str) -> str:
-        """
-        Convert headers to uri encoded safe headers
-        """
-        header = header.replace("\r", "")
-        encoded = urllib.parse.quote(header.encode("utf-8"))
-        return f"uri({encoded})"
+    # Reading
+    ##
 
-    async def get_info(self, bucket: str) -> dict[str, Any] | None:
-        """
-        metadata in resp['metadata']
-        filelist in resp['files']
-        """
-        url = f"https://archive.org/metadata/{bucket}"
+    async def get_info(self, bucket: str) -> dict[str, Any]:
+        """The item's metadata API response: metadata in ['metadata'], files in ['files']."""
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, proxy=self._proxy) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-                utils.log_error_and_raise(
-                    _logger,
-                    f"Get metadata of '{bucket}' failed with status "
-                    f""
-                    f"{resp.status}",
-                )
-                return None
+            async with session.get(
+                f"{METADATA_ENDPOINT}/{bucket}", proxy=self._proxy
+            ) as resp:
+                if resp.status != 200:
+                    raise UploadError(
+                        f"Get metadata of '{bucket}' failed with status {resp.status}"
+                    )
+                return await resp.json()
+
+    @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
+    async def head_bucket(self, bucket: str) -> bool:
+        """Whether the item exists."""
+        async with aiohttp.ClientSession() as session:
+            async with session.head(
+                f"{S3_ENDPOINT}/{bucket}/", proxy=self._proxy
+            ) as resp:
+                return resp.status != 404
+
+    async def verify_bucket(
+        self, bucket: str, md5_by_filename: dict[str, str], timeout: int = 180
+    ) -> tuple[list[str], dict[str, Any]]:
+        """
+        Check that the item holds files with the given MD5s.
+
+        Returns (names of files that are missing or differ, the item's
+        metadata). While IA is still processing the item, keeps checking for up
+        to `timeout` seconds, then raises UploadError.
+        """
+        if not md5_by_filename:
+            raise ValueError(f"No files given to verify in '{bucket}'")
+
+        if not await self.head_bucket(bucket):
+            return list(md5_by_filename), {}
+
+        _logger.debug(f"Verifying bucket {bucket}, wait up to {timeout} seconds.")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            info = await self.get_info(bucket)
+            if not info:  # the item exists but its metadata isn't available yet
+                await asyncio.sleep(1)
+                continue
+            try:
+                remote_md5s = {f["md5"] for f in info["files"]}
+                missing = [
+                    name
+                    for name, md5 in md5_by_filename.items()
+                    if md5 not in remote_md5s
+                ]
+                if not missing or not info.get("pending_tasks"):
+                    return missing, info["metadata"]
+            except KeyError:
+                _logger.debug(f"Incomplete item info, waiting: {info}")
+            await asyncio.sleep(10)
+
+        message = f"Bucket '{bucket}' not ready after {timeout} seconds."
+        _logger.debug(message)
+        raise UploadError(message)
+
+    # Uploading
+    ##
 
     async def create_bucket(
         self,
-        bucket: str,  # for simplicity sake, filename is same as local fliename
+        bucket: str,
         filepaths: list[str],
         meta_mediatype: str,
         meta_title: str,
         meta_description: str,
-        meta_collection: str,  # test_collection if to be deleted in 30 days
-        custom_metadata: dict[
-            str, Any
-        ] = {},  # metadata otherthan those required as params
-        # custom metadata cannot contain _, use - instead
-        option_keep_old_version: bool = False,
-        option_delete_derived_files: bool = True,
-        option_skip_derive_process: bool = False,
+        meta_collection: str,  # "test_collection" items are deleted after 30 days
+        custom_metadata: dict[str, Any] | None = None,
         multipart: bool = False,
     ) -> None:
-        # metadata and headers
-        accepte_mediatypes = [
-            "texts",
-            "etree",
-            "audio",
-            "movies",
-            "software",
-            "image",
-            "data",
-            "web",
-        ]
-        if meta_mediatype not in accepte_mediatypes:
-            utils.log_error_and_raise(
-                _logger,
-                f"'{meta_mediatype}' not in '{accepte_mediatypes}'",
+        """Create the item and upload `filepaths` to it, named as they are locally."""
+        for path in filepaths:
+            if not os.path.exists(path):
+                raise UploadError(f"File {path} does not exist")
+
+        item_headers = build_item_headers(
+            identifier=bucket,
+            mediatype=meta_mediatype,
+            title=meta_title,
+            description=meta_description,
+            collection=meta_collection,
+            total_bytes=sum(os.path.getsize(path) for path in filepaths),
+            authorization=self._authorization,
+            custom_metadata=custom_metadata,
+        )
+
+        placeholder_path = await generate_placeholder()
+        try:
+            await self.upload_file(bucket, placeholder_path, headers=item_headers)
+
+            if not multipart:
+                await asyncio.gather(
+                    *(self.upload_file(bucket, path) for path in filepaths)
+                )
+            else:
+                for path in filepaths:
+                    if os.path.getsize(path) < MULTIPART_MIN_FILE_SIZE:
+                        await self.upload_file(bucket, path, item_headers)
+                    else:
+                        await self.multipart_upload_file(bucket, path, item_headers)
+        finally:
+            os.remove(placeholder_path)
+
+        try:
+            await self.delete_file(bucket, os.path.basename(placeholder_path))
+        except Exception as e:
+            _logger.warning(
+                f"Could not delete the placeholder file from '{bucket}': {e}"
             )
-        if not (
-            5 <= len(bucket) <= 100
-            and re.fullmatch(r"[A-Za-z0-9._-]+", bucket)
-            and (bucket[0].isalpha() or bucket.isnumeric())
-        ):
-            utils.log_error_and_raise(_logger, f"Invalid identifier '{bucket}'")
-
-        required_metadata = {
-            "identifier": bucket,
-            "mediatype": meta_mediatype,
-            "title": meta_title,
-            "description": meta_description,
-            "collection": meta_collection,
-        }
-
-        for k in list(custom_metadata.keys()):
-            v = custom_metadata[k]
-            if k in required_metadata:
-                if v != required_metadata[k]:
-                    _logger.error(
-                        f"parameter['{k}'] = '{required_metadata[k]}', custom['{k}'] = "
-                        f"'{v}'"
-                    )
-                    utils.log_error_and_raise(
-                        _logger, "Discrepancy between parameter and custom metadata."
-                    )
-                else:
-                    del custom_metadata[k]
-        total_bytes = 0
-        for filepath in filepaths:
-            if not os.path.exists(filepath):
-                utils.log_error_and_raise(_logger, f"File {filepath} does not exist")
-            total_bytes += os.path.getsize(filepath)
-
-        headers = {
-            "x-archive-meta-mediatype": meta_mediatype,
-            "x-archive-meta-title": self.safe_headers(meta_title),
-            "x-archive-meta-description": self.safe_headers(meta_description),
-            "x-archive-meta01-collection": meta_collection,
-            "x-amz-auto-make-bucket": "1",
-            "x-archive-size-hint": total_bytes,
-            "x-archive-interactive-priority": 1,
-            "authorization": f"LOW {self._access_key}:{self._secret_key}",
-        }
-
-        option_keep_old_version and headers.update({"x-archive-keep-old-version": 1})
-        option_delete_derived_files and headers.update({"x-archive-cascade-delete": 1})
-        option_skip_derive_process and headers.update({"x-archive-queue-derive": 1})
-
-        if custom_metadata:
-            for key, value in custom_metadata.items():
-                if type(value) != list:
-                    headers[f"x-archive-meta-{key}"] = value
-                else:
-                    for i, v in enumerate(value, start=1):
-                        headers[f"x-archive-meta{str(i).zfill(2)}-{key}"] = v
-
-        headers = {k: str(v) for k, v in headers.items() if v is not None}
-
-        placeholder_filepath = await IAClient.generate_placeholder()
-        await self.upload_file(bucket, placeholder_filepath, headers=headers)
-
-        if not multipart:
-            # upload first to create the bucket
-            await asyncio.gather(
-                *(self.upload_file(bucket, filepath) for filepath in filepaths)
-            )
-        else:
-            for fp in filepaths:
-                if os.path.getsize(fp) < 1024**2 * 8:
-                    await self.upload_file(bucket, fp, headers)
-                else:
-                    await self.mulitpart_upload_file(
-                        bucket, fp, headers, chunk_size=self._mulitpart_chunksize
-                    )
-
-        os.remove(placeholder_filepath)
-        await self.delete_file(bucket, os.path.basename(placeholder_filepath))
 
         _logger.info(f"Uploaded {len(filepaths)} files to internet archive.")
 
-    # delete bucket not allowed, but we can delete
+    @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
+    async def upload_file(
+        self, bucket: str, filepath: str, headers: dict[str, str] | None = None
+    ) -> None:
+        """Upload one file in a single request (to an existing item, or one `headers` create)."""
+        url = f"{S3_ENDPOINT}/{bucket}/{os.path.basename(filepath)}"
+        headers = {
+            **(headers or self._default_headers),
+            "Content-Length": str(os.path.getsize(filepath)),
+        }
+
+        async with self._connection_limit:
+            async with aiohttp.ClientSession() as session:
+                async with session.put(
+                    url,
+                    headers=headers,
+                    data=self._read_file(filepath),
+                    proxy=self._proxy,
+                ) as resp:
+                    if resp.status >= 400:
+                        raise UploadError(
+                            f"Bad status code {resp.status}, resp {await resp.text()}, "
+                            f"when uploading {filepath}"
+                        )
+        _logger.info(f"Successfully uploaded {filepath}.")
+
+    async def multipart_upload_file(
+        self, bucket: str, filepath: str, headers: dict[str, str] | None = None
+    ) -> None:
+        """Upload one file in parts of `multipart_chunk_size`, aborting the upload on failure."""
+        upload_id = await self._multipart_init(bucket, filepath, headers)
+        try:
+            total_size = os.path.getsize(filepath)
+            num_parts = math.ceil(total_size / self._multipart_chunk_size)
+            parts = []
+            for part_number, (start, end) in enumerate(
+                byte_ranges(total_size, num_parts), start=1
+            ):
+                etag = await self._multipart_upload_part(
+                    bucket, filepath, upload_id, part_number, start, end
+                )
+                parts.append({"part_number": part_number, "etag": etag})
+            await self._multipart_complete(bucket, filepath, upload_id, parts)
+        except Exception as e:
+            try:
+                await self._multipart_abort(
+                    bucket, os.path.basename(filepath), upload_id
+                )
+            except Exception as abort_error:  # nothing more we can do
+                _logger.exception(f"Abort failed. {abort_error}")
+            _logger.exception(f"Error when multipart uploading file '{filepath}': {e}")
+            raise UploadError("Multipart upload failed.") from e
+
+        _logger.info(f"Multipart upload {filepath} to bucket '{bucket}' finished.")
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
     async def delete_file(self, bucket: str, filename: str) -> None:
-        url = f"https://s3.us.archive.org/{bucket}/{filename}"
+        """Delete one file from an item (items themselves can't be deleted)."""
         async with aiohttp.ClientSession() as session:
             async with session.delete(
-                url, headers=self._default_headers, proxy=self._proxy
+                f"{S3_ENDPOINT}/{bucket}/{filename}",
+                headers=self._default_headers,
+                proxy=self._proxy,
             ) as resp:
-                body = await resp.text()
-                _logger.debug(f"delete request body: {body}")
+                _logger.debug(f"delete request body: {await resp.text()}")
                 resp.raise_for_status()
-                return
 
-    @staticmethod
-    async def _file_chunker(
-        path: str, chunk_size: int = 1024**2, start: int = 0, end: int | None = None
-    ) -> AsyncIterator[bytes]:
-        async with aiofiles.open(path, "rb") as af:
-            await af.seek(start)
-            pos = start
-
-            while True:
-                if end is not None:
-                    rem = end - pos
-                    if rem <= 0:
-                        break
-                    read_size = min(chunk_size, rem)
-                else:
-                    read_size = chunk_size
-
-                chunk = await af.read(read_size)
-                if not chunk:
-                    break
-                IAClient.global_bytes_uploaded += chunk_size
-                yield chunk
-
-                pos += len(chunk)
+    # Multipart steps
+    ##
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
     async def _multipart_init(
-        self, bucket: str, filepath: str, headers: dict[str, Any]
+        self, bucket: str, filepath: str, headers: dict[str, str] | None
     ) -> str:
-        filename = os.path.basename(filepath)
-        url = f"https://s3.us.archive.org/{bucket}/{filename}?uploads"
-        if not headers:
-            headers = self._default_headers
-        headers |= {"Content-Length": str(os.path.getsize(filepath))}
+        url = f"{S3_ENDPOINT}/{bucket}/{os.path.basename(filepath)}?uploads"
+        headers = {
+            **(headers or self._default_headers),
+            "Content-Length": str(os.path.getsize(filepath)),
+        }
         async with aiohttp.ClientSession() as session:
-            async with self._connection_semaphore:
+            async with self._connection_limit:
                 async with session.post(
                     url, headers=headers, proxy=self._proxy
                 ) as resp:
                     body = await resp.text()
-                    _logger.debug(f"Mulitpart init resp : {body} ")
+                    _logger.debug(f"Multipart init resp : {body} ")
                     if resp.status >= 400:
-                        raise Exception(f"Bad status code {resp.status}")
-                    tree = ElementTree.fromstring(body)
+                        raise UploadError(f"Bad status code {resp.status}")
                     ns = {"ns": "http://s3.amazonaws.com/doc/2006-03-01/"}
-                    upload_id = tree.find("ns:UploadId", ns).text
-                    return upload_id
+                    return ElementTree.fromstring(body).find("ns:UploadId", ns).text
 
     async def _multipart_upload_part(
         self,
@@ -285,294 +381,127 @@ class IAClient:
         upload_id: str,
         part_number: int,
         start: int,
-        end: int,  # [start, end)
-    ) -> str | None:
+        end: int,  # exclusive
+        attempts: int = 20,
+    ) -> str:
+        """Upload bytes [start, end) of the file as one part; returns the part's ETag."""
         filename = os.path.basename(filepath)
-        for _ in range(20):
+        url = f"{S3_ENDPOINT}/{bucket}/{filename}?uploadId={upload_id}&partNumber={part_number}"
+        headers = {**self._default_headers, "Content-Length": str(end - start)}
+
+        for _ in range(attempts):
             try:
-                url = (
-                    f"https://s3.us.archive.org/{bucket}/{filename}?uploadId="
-                    f"{upload_id}&partNumber={part_number}"
-                )
-                header = self._default_headers | {"Content-Length": str(end - start)}
                 async with aiohttp.ClientSession() as session:
-                    async with self._connection_semaphore:
+                    async with self._connection_limit:
                         async with session.put(
                             url,
-                            data=self._file_chunker(filepath, start=start, end=end),
-                            headers=header,
+                            data=self._read_file(filepath, start=start, end=end),
+                            headers=headers,
                             proxy=self._proxy,
                         ) as resp:
                             if resp.status >= 400:
-                                _logger.warning(
-                                    f"Upload part '{filename}' part {part_number} to "
-                                    f"bucket {bucket} failed with statu"
-                                    f"s code {resp.status} and message '"
-                                    f"{await resp.text()}'"
+                                raise UploadError(
+                                    f"Upload part '{filename}' part {part_number} to bucket "
+                                    f"{bucket} failed with status code {resp.status} and "
+                                    f"message '{await resp.text()}'"
                                 )
-                                raise Exception(f"Bad status code {resp.status}")
                             etag = resp.headers.get("ETag")
                             _logger.debug(
-                                f"{part_number} is done, etag {etag}, chunksize "
-                                f"{end - start}"
+                                f"{part_number} is done, etag {etag}, chunksize {end - start}"
                             )
-                            return resp.headers.get("ETag")
-            except Exception:
+                            return etag
+            except Exception as e:
                 _logger.warning(
-                    f"Multipart upload {filename} part {part_number} failed, trying."
+                    f"Multipart upload {filename} part {part_number} failed: {e}"
                 )
+        raise UploadError(
+            f"Part {part_number} of '{filename}' failed {attempts} times."
+        )
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
     async def _multipart_complete(
         self, bucket: str, filepath: str, upload_id: str, parts: list[dict[str, Any]]
     ) -> str:
-        filename = os.path.basename(filepath)
-        url = f"https://s3.us.archive.org/{bucket}/{filename}?uploadId={upload_id}"
-        xml = "<CompleteMultipartUpload>"
-        for part in parts:
-            xml += (
-                f"<Part><PartNumber>{part['part_number']}</PartNumber><ETag>"
-                f"{part['etag']}</ETag></Part>"
+        url = (
+            f"{S3_ENDPOINT}/{bucket}/{os.path.basename(filepath)}?uploadId={upload_id}"
+        )
+        xml = (
+            "<CompleteMultipartUpload>"
+            + "".join(
+                f"<Part><PartNumber>{p['part_number']}</PartNumber><ETag>{p['etag']}</ETag></Part>"
+                for p in parts
             )
-        xml += "</CompleteMultipartUpload>"
-
-        headers = self._default_headers | {"Content-Type": "application/xml"}
+            + "</CompleteMultipartUpload>"
+        )
+        headers = {**self._default_headers, "Content-Type": "application/xml"}
         async with aiohttp.ClientSession() as session:
-            async with self._connection_semaphore:
+            async with self._connection_limit:
                 async with session.post(
                     url, data=xml, headers=headers, proxy=self._proxy
                 ) as resp:
                     text = await resp.text()
                     _logger.debug(
-                        f"Complete upload request resp : {text} with status "
-                        f"{resp.status}"
+                        f"Complete upload request resp : {text} with status {resp.status}"
                     )
                     if resp.status >= 400:
-                        raise Exception(f"Bad status code {resp.status}")
+                        raise UploadError(f"Bad status code {resp.status}")
                     return text
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
-    async def multipart_abort(self, bucket: str, filename: str, upload_id: str) -> str:
-        url = f"https://s3.us.archive.org/{bucket}/{filename}?uploadId={upload_id}"
+    async def _multipart_abort(self, bucket: str, filename: str, upload_id: str) -> str:
+        url = f"{S3_ENDPOINT}/{bucket}/{filename}?uploadId={upload_id}"
         async with aiohttp.ClientSession() as session:
-            async with self._connection_semaphore:
+            async with self._connection_limit:
                 async with session.delete(
                     url, proxy=self._proxy, headers=self._default_headers
                 ) as resp:
-                    _logger.info(
-                        f"Mulitpart upload aborted with msg : '{await resp.text()}'"
-                    )
+                    text = await resp.text()
+                    _logger.info(f"Multipart upload aborted with msg : '{text}'")
                     if resp.status >= 400:
-                        raise Exception(f"Bad status code {resp.status}")
-                    return await resp.text()
-
-    async def mulitpart_upload_file(
-        self,
-        bucket: str,
-        filepath: str,
-        headers: dict[str, Any] | None = None,
-        chunk_size: int = 1024**2 * 8,
-    ) -> None:
-        filename = os.path.basename(filepath)
-
-        upload_id = await self._multipart_init(bucket, filepath, headers)
-
-        try:
-            # parts = []
-            # part_num = 1
-            # upload_tasks = []
-
-            # async for chunk in self._file_chunker(filepath, chunk_size=chunk_size):
-            #     # etag = await self._multipart_upload_part(
-            #     #     bucket, filename, upload_id, part_num, chunk
-            #     # )
-            #     task = asyncio.create_task(
-            #         self._multipart_upload_part(
-            #             bucket=bucket,
-            #             filename=filename,
-            #             upload_id=upload_id,
-            #             part_number=part_num,
-            #             data=chunk,
-            #         )
-            #     )
-            #     upload_tasks.append((part_num, task))
-            #     part_num += 1
-            #
-            # results = await asyncio.gather(*(task for _, task in upload_tasks))
-            # for (num, _), etag in zip(upload_tasks, results):
-            #     parts.append({"part_number": num, "etag": etag})
-
-            parts = []
-            part_num = 1
-
-            total_size = os.path.getsize(filepath)
-            num_chunks = math.ceil(total_size / chunk_size)
-
-            for start, end in utils.divide_into_chunks(total_size, num_chunks):
-                etag = await self._multipart_upload_part(
-                    bucket=bucket,
-                    filepath=filepath,
-                    upload_id=upload_id,
-                    part_number=part_num,
-                    start=start,
-                    end=end,
-                )
-                parts.append({"part_number": part_num, "etag": etag})
-                part_num += 1
-
-            await self._multipart_complete(bucket, filepath, upload_id, parts)
-            _logger.info(f"Mulitpart upload {filepath} to bucket '{bucket}' finished.'")
-        except Exception as e:
-            try:
-                await self.multipart_abort(bucket, filename, upload_id)
-            except Exception as f:  # there's nothing we can do about it
-                _logger.exception(f"Abort failed. {f}")
-            _logger.exception(f"Error when multipart uploading file '{filepath}': {e}")
-            raise Exception("Multipart upload failed.")
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
-    async def upload_file(
-        self, bucket: str, filepath: str, headers: dict[str, Any] | None = None
-    ) -> None:
-        """
-        Upload file to an exsiting bucket, or create a bucket then upload, depending on the headers
-        """
-        url = f"https://s3.us.archive.org/{bucket}/{os.path.basename(filepath)}"
-        if not headers:
-            headers = self._default_headers
-        headers |= {"Content-Length": str(os.path.getsize(filepath))}
-
-        async with self._connection_semaphore:
-            async with aiohttp.ClientSession() as session:
-                async with session.put(
-                    url,
-                    headers=headers,
-                    data=self._file_chunker(filepath),
-                    proxy=self._proxy,
-                ) as resp:
-                    if resp.status >= 400:
-                        text = await resp.text()
-                        raise Exception(
-                            f"Bad status code {resp.status}, resp {text}, "
-                            f"when uploading {filepath}"
-                        )
-                    _logger.info(f"Successfully uploaded {filepath}.")
-        return
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
-    async def head_bucket(self, bucket: str) -> bool:
-        """
-        Check if bucket exists.
-        """
-        url = f"https://s3.us.archive.org/{bucket}/"
-        async with aiohttp.ClientSession() as session:
-            async with session.head(url, proxy=self._proxy) as resp:
-                if resp.status == 404:
-                    return False
-                return True
-
-    async def verify_bucket(
-        self,
-        bucket: str,
-        filepaths: list[str] | None = None,
-        md5_dict: dict[str, str] | None = None,
-        timeout: int = 180,
-    ) -> tuple[list[str], dict[str, Any]]:
-        """
-        Returns bad_filelist, metainfo
-
-        Verify each file in filepaths is present and has same checksum in the bucket.
-        Returns filepaths in the bucket that either not exist or differ from local files.
-        Also return the metainfo from ia.
-
-        Will use md5_dict if provided, otherwise will calculate md5 for each file in filepaths.
-        """
-        if not filepaths and not md5_dict:
-            utils.log_error_and_raise(
-                _logger, f"No filepaths or md5_dict provided, bucket '{bucket}'"
-            )
-
-        if md5_dict:
-            md5_items = md5_dict.items()
-            filepaths = [item[0] for item in md5_items]
-            files_local_hash = [item[1] for item in md5_items]
-        else:
-            files_local_hash = await asyncio.gather(
-                *(utils.async_hash(filepath) for filepath in filepaths)
-            )
-
-        if not await self.head_bucket(bucket):
-            return filepaths, {}
-
-        _logger.debug(f"Verifying bucket {bucket}, wait up to {timeout} seconds.")
-        start_time = asyncio.get_running_loop().time()
-        empty_json = True
-        while asyncio.get_running_loop().time() - start_time < timeout:
-            info = await self.get_info(bucket)
-            if info == {} and empty_json:
-                empty_json == True
-                await asyncio.sleep(1)
-                continue
-            else:
-                empty_json = False
-            try:
-                files_bucket_hash = [d["md5"] for d in info["files"]]
-                result = [
-                    filepaths[idx]
-                    for idx, local_hash in enumerate(files_local_hash)
-                    if local_hash not in files_bucket_hash
-                ]
-
-                if result == [] or (
-                    result != []
-                    and ("pending_tasks" not in info or info["pending_tasks"] == False)
-                ):
-                    return result, info["metadata"]
-            except KeyError:
-                _logger.debug("Pending tasks not found in info.")
-                _logger.debug(info)
-            await asyncio.sleep(10)
-        else:
-            msg = f"Bucket '{bucket}' not ready after {timeout} seconds."
-            _logger.debug(msg)
-            raise Exception(msg)
-
-    async def close(self) -> None:
-        pass
-
-    async def __aenter__(self) -> "IAClient":
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: object,
-    ) -> None:
-        await self.close()
+                        raise UploadError(f"Bad status code {resp.status}")
+                    return text
 
     @staticmethod
-    async def generate_placeholder() -> str:
-        """
-        The code logic requires a placeholder to be uploaded in order to
-        create the bucket and init the whole upload procedure.
-        However, a blank file or if too simple would trigger IA's spam filter
-        and make bucket creation unsuccessful.
-        This function solves that, by randomize AiW and Bible and fill the placeholder.
-        """
-        async with aiofiles.open(proj_path("assets/aiw.txt"), mode="r") as f:
-            aiw_text = await f.read()
-        async with aiofiles.open(proj_path("assets/pg10.txt"), mode="r") as f:
-            pg10_text = await f.read()
-        combined = aiw_text + pg10_text
-        paragraphs = combined.split("\n\n")
-        random.shuffle(paragraphs)
-        paragraphs = random.choices(
-            paragraphs, k=int(len(paragraphs) * random.uniform(0.6, 0.9))
-        )
-        random_text = "\n\n".join(paragraphs)
-        tmp_fd, tmp_path = tempfile.mkstemp(prefix="ph_", suffix=".dat")
-        os.close(tmp_fd)  # Close the os-level file descriptor
-        async with aiofiles.open(tmp_path, mode="wb") as f:
-            await f.write(random_text.encode("utf-8"))
-        return tmp_path
+    async def _read_file(
+        path: str, chunk_size: int = 1024**2, start: int = 0, end: int | None = None
+    ) -> AsyncIterator[bytes]:
+        """Stream bytes [start, end) of the file (to the end if `end` is None)."""
+        async with aiofiles.open(path, "rb") as f:
+            await f.seek(start)
+            position = start
+            while end is None or position < end:
+                read_size = (
+                    chunk_size if end is None else min(chunk_size, end - position)
+                )
+                chunk = await f.read(read_size)
+                if not chunk:
+                    break
+                IAClient.total_bytes_uploaded += len(chunk)
+                position += len(chunk)
+                yield chunk
+
+
+async def generate_placeholder() -> str:
+    """
+    Write a placeholder file for creating an item and return its path.
+
+    A blank or trivially simple file trips IA's spam filter and the item isn't
+    created, so the placeholder is a random selection of paragraphs from Alice
+    in Wonderland and the Bible (assets/).
+    """
+    async with aiofiles.open(proj_path("assets/aiw.txt"), mode="r") as f:
+        aiw_text = await f.read()
+    async with aiofiles.open(proj_path("assets/pg10.txt"), mode="r") as f:
+        pg10_text = await f.read()
+
+    paragraphs = (aiw_text + pg10_text).split("\n\n")
+    random.shuffle(paragraphs)
+    paragraphs = random.choices(
+        paragraphs, k=int(len(paragraphs) * random.uniform(0.6, 0.9))
+    )
+
+    fd, path = tempfile.mkstemp(prefix="ph_", suffix=".dat")
+    os.close(fd)
+    async with aiofiles.open(path, mode="wb") as f:
+        await f.write("\n\n".join(paragraphs).encode("utf-8"))
+    return path

@@ -1,32 +1,47 @@
-# login into licensing portal using selenium,
-# dump cookies, and list available downloads
+"""
+The NVIDIA licensing portal (ui.licensing.nvidia.com), where the vGPU drivers
+are downloaded from.
+
+Logging in drives a real browser with Playwright, clearing NVIDIA's email
+verification by reading the link from Gmail. The browser's cookies are saved
+to config/cookies.json and reused by an aiohttp session for the portal's API,
+so later runs can skip the browser while the cookies stay valid.
+"""
+
 import asyncio
-import atexit
 import json
 import os
 import re
 import time
-from functools import partial
 from typing import Any
 
 import aiofiles
 import aiohttp
-from playwright.async_api import BrowserContext, Page, TimeoutError, async_playwright
+from playwright.async_api import BrowserContext, Page, async_playwright
 from yarl import URL
 
-import utils
-from domain import DownloadInfo, MetaInfo
+from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
+from errors import PortalError
 from gmail_client import GmailClient
 from logger import get_logger
+from utils.files import proj_path
 
 _logger = get_logger(__name__)
 
+API = "https://api.licensing.nvidia.com/v1"
+LOGIN_URL = "https://nvid.nvidia.com/login"
+COOKIES_PATH = "config/cookies.json"
+
+VERIFICATION_SENDER = "account@nvidia.com"
+VERIFICATION_LINK_RE = (
+    r"https://accounts\.nvgs\.nvidia\.com/api/1/message/VerifyEmail\?q=[\w\.\-]+"
+)
+
 
 class NvidiaWebPortal:
-    """
-    Among all public accessable methods, login should not run concurrently
+    """Don't call login() concurrently."""
 
-    """
+    name = SOURCE_NVIDIA
 
     def __init__(
         self,
@@ -35,7 +50,11 @@ class NvidiaWebPortal:
         gmail_client: GmailClient,
         https_proxy: str | None = None,
     ) -> None:
-        self._https_proxy = https_proxy
+        if https_proxy and not re.match(r"https?://", https_proxy):
+            raise PortalError(
+                f"Invalid proxy format {https_proxy}, expected 'http(s)://<host>:<port>'"
+            )
+        self._https_proxy = https_proxy or None
         self._username = username
         self._password = password
         self._gmail_client = gmail_client
@@ -44,296 +63,259 @@ class NvidiaWebPortal:
         self._userinfo: dict[str, Any] | None = None
         self._virtual_groups: dict[str, Any] | None = None
 
-    async def list_meta(self) -> list[MetaInfo] | None:
-        orgname = self._userinfo["user"]["orgName"]
-        vgroup_id = self._virtual_groups["virtualGroups"][0]["id"]
-        url = (
-            f"https://api.licensing.nvidia.com/v1/org/{orgname}/virtual-groups/"
-            f"{vgroup_id}/downloads"
-        )
-        data = {"downloadsFetch": {}}
+    async def close(self) -> None:
+        if self._session:
+            await self._session.close()
+            self._session = None
 
-        async with self._session.post(url, json=data, proxy=self._https_proxy) as resp:
-            if resp.status == 200:
-                json_data = await resp.json()
-                return [download | {"extra": {}} for download in json_data["downloads"]]
-            else:
-                utils.log_error_and_raise(
-                    _logger,
-                    f"List downloads request failed with status " f"" f"{resp.status}",
+    # Portal API
+    ##
+
+    async def list_meta(self) -> list[MetaInfo]:
+        data = await self._post_api("downloads", {"downloadsFetch": {}})
+        return [download | {"extra": {}} for download in data["downloads"]]
+
+    async def get_download_url(self, download_id: str) -> DownloadInfo:
+        data = await self._post_api("download/url", {"downloadId": [download_id]})
+        download_info = data["downloadUrls"][0]
+        download_info["cookies"] = self._session_cookies()
+        return download_info
+
+    async def _post_api(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST to <API>/org/<org>/virtual-groups/<group>/<path> and return the JSON reply."""
+        org_name = self._userinfo["user"]["orgName"]
+        group_id = self._virtual_groups["virtualGroups"][0]["id"]
+        url = f"{API}/org/{org_name}/virtual-groups/{group_id}/{path}"
+
+        async with self._session.post(
+            url, json=payload, proxy=self._https_proxy
+        ) as resp:
+            if resp.status != 200:
+                raise PortalError(
+                    f"Request to '{path}' failed with status {resp.status}"
                 )
-                return None
+            return await resp.json()
 
-    async def get_download_url(self, download_id: str) -> DownloadInfo | None:
-        orgname = self._userinfo["user"]["orgName"]
-        vgroup_id = self._virtual_groups["virtualGroups"][0]["id"]
-        url = (
-            f"https://api.licensing.nvidia.com/v1/org/{orgname}/virtual-"
-            f"groups/{vgroup_id}/download/url"
-        )
-        data = {"downloadId": [download_id]}
-
-        async with self._session.post(url, json=data, proxy=self._https_proxy) as resp:
-            if resp.status == 200:
-                json_data = await resp.json()
-                download_info = json_data["downloadUrls"][0]
-                download_info["cookies"] = self._get_session_cookies()
-                return download_info
-            else:
-                utils.log_error_and_raise(
-                    _logger,
-                    f"Get download url request failed with status "
-                    f""
-                    f"{resp.status}",
-                )
-
-    async def is_loggedin(self) -> bool:
+    async def is_logged_in(self) -> bool:
+        if self._session is None:
+            return False
         try:
             await self._update_userinfo()
             return True
-        except:
+        except (PortalError, aiohttp.ClientError, asyncio.TimeoutError, KeyError):
             return False
 
     async def _update_userinfo(self) -> None:
-        """
-        Update userinfo and virtual groups.
-        Also serves as a healthcheck, returns True if both fetches succeed.
-        """
-        userinfo_url = "https://api.licensing.nvidia.com/v1/users/me"
-        vgroups_url_tmpl = (
-            "https://api.licensing.nvidia.com/v1/org/{orgname}/virtual-groups"
-        )
-        async with self._session.get(userinfo_url, proxy=self._https_proxy) as resp:
-            if resp.status == 200:
-                info = await resp.json()
-                orgname = info["user"]["orgName"]
-                async with self._session.get(
-                    vgroups_url_tmpl.format(orgname=orgname), proxy=self._https_proxy
-                ) as v_resp:
-                    if v_resp.status == 200:
-                        self._userinfo = info
-                        self._virtual_groups = await v_resp.json()
-                        return
-                    utils.log_error_and_raise(
-                        _logger,
-                        f"Get virtual groups request failed with status "
-                        f"{v_resp.status}",
-                    )
-            utils.log_error_and_raise(
-                _logger,
-                f"Update userinfo request failed with status {resp.status}",
-            )
+        """Fetch the user and their virtual groups; fails when the session isn't logged in."""
+        async with self._session.get(
+            f"{API}/users/me", proxy=self._https_proxy
+        ) as resp:
+            if resp.status != 200:
+                raise PortalError(
+                    f"Update userinfo request failed with status {resp.status}"
+                )
+            userinfo = await resp.json()
+
+        org_name = userinfo["user"]["orgName"]
+        async with self._session.get(
+            f"{API}/org/{org_name}/virtual-groups", proxy=self._https_proxy
+        ) as resp:
+            if resp.status != 200:
+                raise PortalError(
+                    f"Get virtual groups request failed with status {resp.status}"
+                )
+            self._virtual_groups = await resp.json()
+        self._userinfo = userinfo
+
+    # Login
+    ##
 
     async def login(self, debug: bool = False) -> None:
-        login_url = "https://nvid.nvidia.com/login"
+        """Reuse saved cookies if they still work, otherwise log in with the browser."""
         _logger.info("Authenticating to Nvidia...")
 
         if not self._session:
             await self._load_session_from_cookies()
-        if await self.is_loggedin():
+        if await self.is_logged_in():
             _logger.info("Loaded existing Nvidia session from cookies.")
             return
 
-        if self._https_proxy and (
-            (
-                not self._https_proxy.startswith("https://")
-                and not self._https_proxy.startswith("http://")
-            )
-            or ":" not in self._https_proxy
-        ):
-            _logger.error("https proxy must in format 'http(s)://<host>:<port>'")
-            utils.log_error_and_raise(
-                _logger, f"Invalid proxy format {self._https_proxy}"
-            )
-        proxy_options = None if not self._https_proxy else {"server": self._https_proxy}
-
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=not debug, proxy=proxy_options)
+            browser = await p.chromium.launch(
+                headless=not debug,
+                proxy={"server": self._https_proxy} if self._https_proxy else None,
+            )
             _logger.info("Launched local playwright instance.")
-
             context = await browser.new_context()
             page = await context.new_page()
-            await page.goto(login_url, wait_until="networkidle")
 
-            # cookies button
-            try:
-                await page.get_by_role("button", name="Accept All").click(timeout=1000)
-                await asyncio.sleep(1)
-            except Exception:
-                _logger.debug("No cookies button, skip.")
+            await self._fill_in_login_form(page)
+            await self._finish_login(context, page)
 
-            # email and password
-            await page.get_by_role("textbox", name="please enter email").fill(
-                self._username
-            )
-            await page.get_by_role("button", name="Sign In").click()
-            await page.wait_for_url("https://login.nvgs.nvidia.com/v1/login/password**")
-            await page.get_by_role("textbox", name="Password").fill(self._password)
-            await page.get_by_role("button", name="Log In").click()
-            _logger.debug("Proceed to the last step of login.")
-
-            # try login in a loop
-            # TODO: Nvidia asks for 2fa sometimes. Add it here
-            urls = {
-                "success": "https://ui.licensing.nvidia.com",
-                "email_verification": "https://login.nvgs.nvidia.com/v1/nfactor/email-auth-wait"
-                "**",
-            }
-            for _ in range(3):
-                try:
-                    tag = await playwright_wait_for_any(page, urls, timeout=30)
-                except Exception:
-                    utils.log_error_and_raise(_logger, "Timeout on last step of login.")
-
-                if tag == "success":
-                    try:
-                        await page.wait_for_selector(
-                            "span.button-text", state="visible"
-                        )
-                        _logger.info("Successfully logged in.")
-                        break
-                    except Exception:
-                        continue
-
-                elif tag == "email_verification":
-                    _logger.info("Email verification required.")
-                    try:
-                        link = await self._wait_for_verification_link()
-                    except Exception:
-                        _logger.warning("Email verification timeout. Try again anyway.")
-                        continue
-
-                    page2 = await context.new_page()
-                    await page2.goto(link)
-                    await asyncio.sleep(10)
-                    await page2.close()
-                    _logger.info("Email verification cleared.")
-
-                await page.bring_to_front()
-                _logger.info("Proceed.")
-
-            await self._load_session_from_context(context)
+            await self._save_cookies_and_load_session(context)
             await self._update_userinfo()
             await page.close()
             await context.close()
-
-            try:
-                sub_end_date = self._virtual_groups["virtualGroups"][0]["entitlements"][
-                    0
-                ]["entitlementProductKeys"][0]["entitlementFeatures"][0]["endDate"]
-                _logger.info("Current subscription ends at %s", sub_end_date)
-            except (KeyError, IndexError):
-                _logger.warning("Cannot get virtual groups entitlements ending date.")
+            self._log_subscription_end_date()
 
             if debug:
                 input("Press Enter to continue...")
 
-        _logger.info("Playright quitted.")
+        _logger.info("Playwright quit.")
+
+    async def _fill_in_login_form(self, page: Page) -> None:
+        await page.goto(LOGIN_URL, wait_until="networkidle")
+        try:
+            await page.get_by_role("button", name="Accept All").click(timeout=1000)
+            await asyncio.sleep(1)
+        except Exception:
+            _logger.debug("No cookies button, skip.")
+
+        await page.get_by_role("textbox", name="please enter email").fill(
+            self._username
+        )
+        await page.get_by_role("button", name="Sign In").click()
+        await page.wait_for_url("https://login.nvgs.nvidia.com/v1/login/password**")
+        await page.get_by_role("textbox", name="Password").fill(self._password)
+        await page.get_by_role("button", name="Log In").click()
+        _logger.debug("Proceed to the last step of login.")
+
+    async def _finish_login(
+        self, context: BrowserContext, page: Page, attempts: int = 3
+    ) -> None:
+        """
+        After the password, NVIDIA either lands on the portal or asks to click a
+        link it emails. Handle the email step and wait for the portal.
+        NVIDIA occasionally asks for another kind of 2FA, which isn't handled.
+        """
+        next_pages = {
+            "success": "https://ui.licensing.nvidia.com",
+            "email_verification": "https://login.nvgs.nvidia.com/v1/nfactor/email-auth-wait**",
+        }
+        for _ in range(attempts):
+            try:
+                reached = await wait_for_any_url(page, next_pages, timeout=30)
+            except Exception as e:
+                raise PortalError("Timeout on last step of login.") from e
+
+            if reached == "success":
+                try:
+                    await page.wait_for_selector("span.button-text", state="visible")
+                    _logger.info("Successfully logged in.")
+                    return
+                except Exception:
+                    continue
+
+            _logger.info("Email verification required.")
+            try:
+                link = await self._wait_for_verification_link()
+            except PortalError:
+                _logger.warning("Email verification timeout. Try again anyway.")
+                continue
+            verification_page = await context.new_page()
+            await verification_page.goto(link)
+            await asyncio.sleep(10)
+            await verification_page.close()
+            _logger.info("Email verification cleared.")
+            await page.bring_to_front()
+            _logger.info("Proceed.")
 
     async def _wait_for_verification_link(self, timeout: int = 60) -> str:
         """
-        Wait for verification email, using gmail client
-        Returns verification code. Or raise timeout exception.
+        Poll Gmail for NVIDIA's verification email (sent at most a minute
+        before we started waiting), trash it and return its link.
         """
-
-        nvidia_sender_email = "account@nvidia.com"
-        nvidia_veri_link_re = (
-            r"https://accounts\.nvgs\.nvidia\.com/api/1/message/VerifyEmail\?q"
-            r"=[\w\.\-]+"
-        )
-
         _logger.info(f"Waiting for verification email up to {timeout} seconds.")
-
-        start_time = time.time()  # we need real time
+        start_time = time.time()  # wall clock, to compare with email dates
         while time.time() < start_time + timeout:
             await asyncio.sleep(1)
-            eid_tuples = await self._gmail_client.search_for(nvidia_sender_email)
-            mail_data_list = [
+            found = await self._gmail_client.search_for(VERIFICATION_SENDER)
+            mails = [
                 await self._gmail_client.get_mail(eid, mailbox)
-                for mailbox, eid in eid_tuples
+                for mailbox, eid in found
             ]
-            mail_data_list.sort(key=lambda x: x["time"], reverse=True)  # newest first
+            mails.sort(key=lambda m: m["time"], reverse=True)  # newest first
 
-            for mail_data in mail_data_list:
-                if mail_data["time"] < start_time - 60:
+            for mail in mails:
+                if mail["time"] < start_time - 60:
                     continue
-
-                matches = re.findall(nvidia_veri_link_re, mail_data["body"])
-                if matches == []:
+                links = re.findall(VERIFICATION_LINK_RE, mail["body"])
+                if not links:
                     _logger.debug("No verification link found, skip.")
                     continue
-
-                # matched, delete the verification email and return
                 _logger.info("Verification email received.")
-                _logger.debug(matches[0])
+                _logger.debug(links[0])
                 await self._gmail_client.delete_mail(
-                    mail_data["eid"], mailbox=mail_data["mailbox"]
+                    mail["eid"], mailbox=mail["mailbox"]
                 )
-                return matches[0]
+                return links[0]
 
         _logger.error("Timeout waiting for verification email.")
-        raise TimeoutError("Timeout waiting for verification email.")
+        raise PortalError("Timeout waiting for verification email.")
 
-    async def _load_session_from_context(self, context: BrowserContext) -> None:
+    def _log_subscription_end_date(self) -> None:
+        try:
+            group = self._virtual_groups["virtualGroups"][0]
+            feature = group["entitlements"][0]["entitlementProductKeys"][0][
+                "entitlementFeatures"
+            ][0]
+            _logger.info("Current subscription ends at %s", feature["endDate"])
+        except (KeyError, IndexError):
+            _logger.warning("Cannot get virtual groups entitlements ending date.")
+
+    # Cookies and the API session
+    ##
+
+    async def _save_cookies_and_load_session(self, context: BrowserContext) -> None:
+        # Visiting the API once makes the browser hold the API domain's cookies too.
         current_page = context.pages[-1]
         page = await context.new_page()
-        await page.goto("https://api.licensing.nvidia.com/v1/users/me")
+        await page.goto(f"{API}/users/me")
         await page.close()
         await current_page.bring_to_front()
-        playwright_cookies = await context.cookies()
-        async with aiofiles.open(utils.proj_path("config/cookies.json"), "w") as f:
-            await f.write(json.dumps(playwright_cookies))
 
+        async with aiofiles.open(proj_path(COOKIES_PATH), "w") as f:
+            await f.write(json.dumps(await context.cookies()))
         await self._load_session_from_cookies()
 
     async def _load_session_from_cookies(self) -> None:
-        if not os.path.exists(utils.proj_path("config/cookies.json")):
+        """Replace the API session with one holding the saved browser cookies, if any."""
+        if not os.path.exists(proj_path(COOKIES_PATH)):
             return
-        async with aiofiles.open(utils.proj_path("config/cookies.json"), "r") as f:
-            playwright_cookies = json.loads(await f.read())
+        async with aiofiles.open(proj_path(COOKIES_PATH), "r") as f:
+            browser_cookies = json.loads(await f.read())
 
-        session = aiohttp.ClientSession()
-        atexit.register(partial(utils.run_async_blocking, session.close))
-
-        jar = session.cookie_jar
-        for cookie in playwright_cookies:
+        await self.close()
+        self._session = aiohttp.ClientSession()
+        for cookie in browser_cookies:
             if "domain" in cookie:
-                jar.update_cookies(
+                self._session.cookie_jar.update_cookies(
                     {cookie["name"]: cookie["value"]},
                     response_url=URL(f"http://{cookie['domain']}"),
                 )
             else:
-                jar.update_cookies({cookie["name"]: cookie["value"]})
+                self._session.cookie_jar.update_cookies(
+                    {cookie["name"]: cookie["value"]}
+                )
 
-        self._session = session
-
-    def _get_session_cookies(self) -> dict[str, str]:
+    def _session_cookies(self) -> dict[str, str]:
         if not self._session:
             return {}
         return {cookie.key: cookie.value for cookie in self._session.cookie_jar}
 
 
-async def playwright_wait_for_any(
-    page: Page, urls: dict[str, str], timeout: int = 30
-) -> str:
-    """
-    Wait for any of the urls to be loaded, return when any of them is loaded.
-    Raise timeout if all timeout
-    """
-
-    tasks = {
-        asyncio.create_task(page.wait_for_url(url, timeout=timeout * 1000)): tag
-        for tag, url in urls.items()
+async def wait_for_any_url(page: Page, urls: dict[str, str], timeout: int = 30) -> str:
+    """Wait until the page reaches one of `urls` ({name: url pattern}) and return its name."""
+    waits = {
+        asyncio.create_task(page.wait_for_url(url, timeout=timeout * 1000)): name
+        for name, url in urls.items()
     }
-
     done, pending = await asyncio.wait(
-        tasks.keys(), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        waits.keys(), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
     )
-
     for task in pending:
         task.cancel()
-
-    for finished_task in done:
-        if finished_task.exception() is None:
-            return tasks[finished_task]
-    raise TimeoutError("Timeout, no url matches the criteria.")
+    for task in done:
+        if task.exception() is None:
+            return waits[task]
+    raise PortalError("Timeout, no url matches the criteria.")
