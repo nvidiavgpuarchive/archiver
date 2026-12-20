@@ -4,6 +4,12 @@ Command line entry point:
     uv run python src/main.py --help
 """
 
+# This must run before aiohttp is imported: it builds its TLS context then.
+from utils.tls import use_system_ca_bundle
+
+use_system_ca_bundle()
+
+# isort: split
 import argparse
 import asyncio
 import json

@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 import pytest
 
@@ -59,3 +60,53 @@ def test_every() -> None:
     assert not every.due()
     every.make_due()
     assert every.due()
+
+
+def test_hash_file_matches_hashlib(tmp_path: pytest.TempPathFactory) -> None:
+    import hashlib
+
+    from utils import hashing
+
+    data = os.urandom(3 * 1024 * 1024 + 123)
+    path = tmp_path / "data.bin"
+    path.write_bytes(data)
+    algorithms = [hashlib.md5, hashlib.sha256, hashlib.blake2b]
+    original_read_size = hashing.READ_SIZE
+    hashing.READ_SIZE = 1024 * 1024  # several pieces, the last one partial
+    try:
+        digests = hashing.hash_file(str(path), algorithms)
+    finally:
+        hashing.READ_SIZE = original_read_size
+    assert digests == {a().name: a(data).hexdigest() for a in algorithms}
+
+
+def test_use_system_ca_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory
+) -> None:
+    import ssl
+
+    from utils import tls
+
+    bundle = tmp_path / "bundle.crt"
+    bundle.write_text("")
+    monkeypatch.setenv("SSL_CERT_FILE", "")  # unset, but restored after the test
+    monkeypatch.setattr(
+        tls, "_SYSTEM_CA_BUNDLES", [str(tmp_path / "missing"), str(bundle)]
+    )
+    paths = ssl.get_default_verify_paths()
+
+    monkeypatch.setattr(
+        ssl,
+        "get_default_verify_paths",
+        lambda: paths._replace(openssl_cafile=str(bundle)),
+    )
+    tls.use_system_ca_bundle()
+    assert os.environ["SSL_CERT_FILE"] == ""  # Python's default exists: leave it
+
+    monkeypatch.setattr(
+        ssl,
+        "get_default_verify_paths",
+        lambda: paths._replace(openssl_cafile="/nonexistent"),
+    )
+    tls.use_system_ca_bundle()
+    assert os.environ["SSL_CERT_FILE"] == str(bundle)

@@ -6,6 +6,10 @@ global:
 nvidia_portal:
   nvidia_username: "example_username"
   nvidia_password: "example_password"
+  # Optional: a Chrome/Chromium to log in with instead of Playwright's own
+  # (run `uv run playwright install chromium` for that). Needed on NixOS,
+  # where Playwright's browser can't start; e.g. the path of google-chrome.
+  browser_executable: ""
 
 downloader:
   num_chunks: 32

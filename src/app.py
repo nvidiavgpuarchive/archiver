@@ -52,6 +52,7 @@ def make_source(name: str, config: AppConfig) -> Source:
             password=config.nvidia_portal.nvidia_password,
             gmail_client=gmail_client,
             https_proxy=config.global_.https_proxy,
+            browser_executable=config.nvidia_portal.browser_executable,
         )
     if name == SOURCE_AWS_S3:
         return AwsS3(config.aws_s3)

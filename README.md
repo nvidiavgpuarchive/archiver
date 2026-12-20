@@ -30,6 +30,9 @@ interactions with storage providers, and portal-like operations for organizing m
 - **7-Zip** (`7z` on the `PATH`), used to check downloaded zip files.
 - For `--sync-nvidia`: Playwright's Chromium (`uv run playwright install chromium`)
   and a Gmail account (IMAP) that receives the NVIDIA account's verification emails.
+  On NixOS Playwright's Chromium can't start; set `nvidia_portal.browser_executable`
+  to an installed Chrome or Chromium instead. If a login fails, a screenshot of the
+  page it stopped on is saved to `config/last-login-failure.png`.
 
 ### Installation
 

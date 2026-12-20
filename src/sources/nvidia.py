@@ -2,10 +2,12 @@
 The NVIDIA licensing portal (ui.licensing.nvidia.com), where the vGPU drivers
 are downloaded from.
 
-Logging in drives a real browser with Playwright, clearing NVIDIA's email
-verification by reading the link from Gmail. The browser's cookies are saved
-to config/cookies.json and reused by an aiohttp session for the portal's API,
-so later runs can skip the browser while the cookies stay valid.
+Logging in drives a headless browser with Playwright through NVIDIA's login
+form, clearing the email verification NVIDIA sometimes asks for by reading
+the link from Gmail. The browser's cookies are saved to config/cookies.json
+and reused by an aiohttp session for the portal's API, so later runs skip the
+browser while the cookies stay valid. If a login fails, a screenshot of the
+page it stopped on is saved to config/last-login-failure.png.
 """
 
 import asyncio
@@ -17,7 +19,9 @@ from typing import Any
 
 import aiofiles
 import aiohttp
-from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import BrowserContext, Page
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright
 from yarl import URL
 
 from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
@@ -31,6 +35,11 @@ _logger = get_logger(__name__)
 API = "https://api.licensing.nvidia.com/v1"
 LOGIN_URL = "https://nvid.nvidia.com/login"
 COOKIES_PATH = "config/cookies.json"
+FAILURE_SCREENSHOT_PATH = "config/last-login-failure.png"
+
+LOGIN_TIMEOUT = 180  # seconds, including an email verification
+STEP_TIMEOUT = 30  # seconds for each page of the login form
+MAX_EMAIL_VERIFICATIONS = 3
 
 VERIFICATION_SENDER = "account@nvidia.com"
 VERIFICATION_LINK_RE = (
@@ -49,7 +58,9 @@ class NvidiaWebPortal:
         password: str,
         gmail_client: GmailClient,
         https_proxy: str | None = None,
+        browser_executable: str | None = None,
     ) -> None:
+        """`browser_executable`: a Chrome/Chromium to use instead of Playwright's own."""
         if https_proxy and not re.match(r"https?://", https_proxy):
             raise PortalError(
                 f"Invalid proxy format {https_proxy}, expected 'http(s)://<host>:<port>'"
@@ -58,6 +69,7 @@ class NvidiaWebPortal:
         self._username = username
         self._password = password
         self._gmail_client = gmail_client
+        self._browser_executable = browser_executable or None
 
         self._session: aiohttp.ClientSession | None = None
         self._userinfo: dict[str, Any] | None = None
@@ -130,7 +142,7 @@ class NvidiaWebPortal:
     # Login
     ##
 
-    async def login(self, debug: bool = False) -> None:
+    async def login(self) -> None:
         """Reuse saved cookies if they still work, otherwise log in with the browser."""
         _logger.info("Authenticating to Nvidia...")
 
@@ -140,85 +152,119 @@ class NvidiaWebPortal:
             _logger.info("Loaded existing Nvidia session from cookies.")
             return
 
+        started = time.monotonic()
         async with async_playwright() as p:
             browser = await p.chromium.launch(
-                headless=not debug,
+                headless=True,
+                executable_path=self._browser_executable,
                 proxy={"server": self._https_proxy} if self._https_proxy else None,
             )
-            _logger.info("Launched local playwright instance.")
             context = await browser.new_context()
             page = await context.new_page()
+            try:
+                await self._submit_credentials(page)
+                await self._wait_until_logged_in(context, page)
+                await self._save_cookies(context)
+            except Exception:
+                await self._save_failure_screenshot(page)
+                raise
+            finally:
+                await browser.close()
 
-            await self._fill_in_login_form(page)
-            await self._finish_login(context, page)
+        await self._load_session_from_cookies()
+        await self._update_userinfo()
+        _logger.info(
+            f"Logged in to Nvidia in {time.monotonic() - started:.0f} seconds."
+        )
+        self._log_subscription_end_date()
 
-            await self._save_cookies_and_load_session(context)
-            await self._update_userinfo()
-            await page.close()
-            await context.close()
-            self._log_subscription_end_date()
-
-            if debug:
-                input("Press Enter to continue...")
-
-        _logger.info("Playwright quit.")
-
-    async def _fill_in_login_form(self, page: Page) -> None:
-        await page.goto(LOGIN_URL, wait_until="networkidle")
+    async def _submit_credentials(self, page: Page) -> None:
+        """Fill in the two-step form: email, then password."""
+        await page.goto(LOGIN_URL, wait_until="domcontentloaded")
         try:
-            await page.get_by_role("button", name="Accept All").click(timeout=1000)
-            await asyncio.sleep(1)
-        except Exception:
-            _logger.debug("No cookies button, skip.")
+            await page.get_by_role("button", name="Accept All").click(timeout=5000)
+        except PlaywrightTimeoutError:
+            _logger.debug("No cookie banner.")
 
-        await page.get_by_role("textbox", name="please enter email").fill(
+        await page.get_by_role("textbox", name=re.compile("email", re.I)).first.fill(
             self._username
         )
-        await page.get_by_role("button", name="Sign In").click()
-        await page.wait_for_url("https://login.nvgs.nvidia.com/v1/login/password**")
-        await page.get_by_role("textbox", name="Password").fill(self._password)
-        await page.get_by_role("button", name="Log In").click()
-        _logger.debug("Proceed to the last step of login.")
+        await page.get_by_role(
+            "button", name=re.compile("^(sign in|next|continue)$", re.I)
+        ).first.click()
 
-    async def _finish_login(
-        self, context: BrowserContext, page: Page, attempts: int = 3
+        password = page.locator("input[type=password]")
+        await password.wait_for(state="visible", timeout=STEP_TIMEOUT * 1000)
+        await password.fill(self._password)
+        await page.get_by_role("button", name=re.compile("^log in$", re.I)).click()
+        _logger.debug("Credentials submitted.")
+
+    async def _wait_until_logged_in(self, context: BrowserContext, page: Page) -> None:
+        """
+        After the password NVIDIA bounces through several redirects, sometimes
+        via an email verification step, and lands on the licensing portal. The
+        login counts as done once the licensing API accepts the browser's
+        cookies, which doesn't depend on how the portal looks.
+        """
+        deadline = time.monotonic() + LOGIN_TIMEOUT
+        verification_attempts = 0
+        unknown_factor_seen = 0  # consecutive checks on an unsupported 2FA page
+        while time.monotonic() < deadline:
+            await asyncio.sleep(1)
+            on_email_step = "/nfactor/email" in page.url
+            unknown_factor_seen = (
+                unknown_factor_seen + 1
+                if "/nfactor/" in page.url and not on_email_step
+                else 0
+            )
+
+            if on_email_step:
+                if verification_attempts == MAX_EMAIL_VERIFICATIONS:
+                    raise PortalError(
+                        "Email verification didn't go through; giving up."
+                    )
+                verification_attempts += 1
+                await self._clear_email_verification(context, page, deadline)
+            elif unknown_factor_seen >= 2:  # not just passing through
+                raise PortalError(
+                    f"NVIDIA asks for a second factor this code can't handle: {page.url}"
+                )
+            elif "ui.licensing.nvidia.com" in page.url:
+                response = await context.request.get(
+                    f"{API}/users/me", fail_on_status_code=False
+                )
+                if response.ok:
+                    return
+        raise PortalError(
+            f"Login didn't finish within {LOGIN_TIMEOUT} seconds; last page: {page.url}"
+        )
+
+    async def _clear_email_verification(
+        self, context: BrowserContext, page: Page, deadline: float
     ) -> None:
         """
-        After the password, NVIDIA either lands on the portal or asks to click a
-        link it emails. Handle the email step and wait for the portal.
-        NVIDIA occasionally asks for another kind of 2FA, which isn't handled.
+        Open the link NVIDIA emails to confirm the login, and keep it open until
+        the login page moves on (or 20 seconds pass). If no email arrives in
+        time, log it and return so the caller can try again.
         """
-        next_pages = {
-            "success": "https://ui.licensing.nvidia.com",
-            "email_verification": "https://login.nvgs.nvidia.com/v1/nfactor/email-auth-wait**",
-        }
-        for _ in range(attempts):
-            try:
-                reached = await wait_for_any_url(page, next_pages, timeout=30)
-            except Exception as e:
-                raise PortalError("Timeout on last step of login.") from e
+        _logger.info("Email verification required.")
+        time_left = int(deadline - time.monotonic())
+        try:
+            link = await self._wait_for_verification_link(timeout=max(time_left, 1))
+        except PortalError as e:
+            _logger.warning(f"{e} Trying again.")
+            return
 
-            if reached == "success":
-                try:
-                    await page.wait_for_selector("span.button-text", state="visible")
-                    _logger.info("Successfully logged in.")
-                    return
-                except Exception:
-                    continue
-
-            _logger.info("Email verification required.")
-            try:
-                link = await self._wait_for_verification_link()
-            except Exception as e:  # e.g. timeout or an IMAP error
-                _logger.warning(f"Email verification failed ({e}). Try again anyway.")
-                continue
-            verification_page = await context.new_page()
-            await verification_page.goto(link)
-            await asyncio.sleep(10)
+        verification_page = await context.new_page()
+        try:
+            await verification_page.goto(link, wait_until="load")
+            for _ in range(20):
+                if "/nfactor/email" not in page.url:
+                    break
+                await asyncio.sleep(1)
+        finally:
             await verification_page.close()
-            _logger.info("Email verification cleared.")
-            await page.bring_to_front()
-            _logger.info("Proceed.")
+        _logger.info("Email verification link opened.")
 
     async def _wait_for_verification_link(self, timeout: int = 60) -> str:
         """
@@ -250,8 +296,18 @@ class NvidiaWebPortal:
                 )
                 return links[0]
 
-        _logger.error("Timeout waiting for verification email.")
         raise PortalError("Timeout waiting for verification email.")
+
+    async def _save_failure_screenshot(self, page: Page) -> None:
+        """Keep a picture of where the login got stuck, e.g. after NVIDIA restyles a page."""
+        _logger.error(f"Login failed on {page.url}")
+        try:
+            await page.screenshot(
+                path=proj_path(FAILURE_SCREENSHOT_PATH), full_page=True
+            )
+            _logger.error(f"Screenshot of that page saved to {FAILURE_SCREENSHOT_PATH}")
+        except Exception as e:
+            _logger.warning(f"Could not save a login failure screenshot: {e}")
 
     def _log_subscription_end_date(self) -> None:
         try:
@@ -266,17 +322,9 @@ class NvidiaWebPortal:
     # Cookies and the API session
     ##
 
-    async def _save_cookies_and_load_session(self, context: BrowserContext) -> None:
-        # Visiting the API once makes the browser hold the API domain's cookies too.
-        current_page = context.pages[-1]
-        page = await context.new_page()
-        await page.goto(f"{API}/users/me")
-        await page.close()
-        await current_page.bring_to_front()
-
+    async def _save_cookies(self, context: BrowserContext) -> None:
         async with aiofiles.open(proj_path(COOKIES_PATH), "w") as f:
             await f.write(json.dumps(await context.cookies()))
-        await self._load_session_from_cookies()
 
     async def _load_session_from_cookies(self) -> None:
         """Replace the API session with one holding the saved browser cookies, if any."""
@@ -302,20 +350,3 @@ class NvidiaWebPortal:
         if not self._session:
             return {}
         return {cookie.key: cookie.value for cookie in self._session.cookie_jar}
-
-
-async def wait_for_any_url(page: Page, urls: dict[str, str], timeout: int = 30) -> str:
-    """Wait until the page reaches one of `urls` ({name: url pattern}) and return its name."""
-    waits = {
-        asyncio.create_task(page.wait_for_url(url, timeout=timeout * 1000)): name
-        for name, url in urls.items()
-    }
-    done, pending = await asyncio.wait(
-        waits.keys(), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-    )
-    for task in pending:
-        task.cancel()
-    for task in done:
-        if task.exception() is None:
-            return waits[task]
-    raise PortalError("Timeout, no url matches the criteria.")

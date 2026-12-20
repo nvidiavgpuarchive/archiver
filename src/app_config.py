@@ -21,6 +21,9 @@ class GlobalConfig:
 class NvidiaPortalConfig:
     nvidia_username: str
     nvidia_password: str
+    # A Chrome/Chromium for logging in, instead of Playwright's own browser
+    # (needed where that can't run, e.g. NixOS). Empty: Playwright's.
+    browser_executable: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,7 @@ def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
         nvidia_portal=NvidiaPortalConfig(
             nvidia_username=nvidia_portal_config["nvidia_username"],
             nvidia_password=nvidia_portal_config["nvidia_password"],
+            browser_executable=nvidia_portal_config.get("browser_executable") or "",
         ),
         downloader=DownloaderConfig(num_chunks=downloader_config["num_chunks"]),
         imap=ImapConfig(
