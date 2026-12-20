@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+import pytest_asyncio
 
 import ia_client
 from ia_client import IAClient, build_item_headers
@@ -82,3 +83,125 @@ async def test_upload_does_not_change_default_headers(
     assert received == ["PUT"]
     assert client._default_headers == defaults_before
     server.close()
+
+
+class FakeS3Server:
+    """Records each request as (method, path with query, lower-cased headers)."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+
+    async def handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+        request_line, *header_lines = head.strip().split("\r\n")
+        method, target, _ = request_line.split(" ")
+        headers = {
+            k.strip().lower(): v.strip()
+            for k, v in (line.split(":", 1) for line in header_lines)
+        }
+        # The multipart init sends the file's Content-Length but no body.
+        if "content-length" in headers and not target.endswith("?uploads"):
+            await reader.readexactly(int(headers["content-length"]))
+        self.requests.append((method, target, headers))
+
+        body = b""
+        extra = ""
+        if target.endswith("?uploads"):
+            body = (
+                b'<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                b"<UploadId>upload-1</UploadId></InitiateMultipartUploadResult>"
+            )
+        elif "partNumber=" in target:
+            extra = f'ETag: "etag-{target.split("partNumber=")[1]}"\r\n'
+        writer.write(
+            f"HTTP/1.1 200 OK\r\n{extra}Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        writer.close()
+
+
+@pytest_asyncio.fixture
+async def fake_s3(monkeypatch: pytest.MonkeyPatch) -> FakeS3Server:
+    fake = FakeS3Server()
+    server = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    monkeypatch.setattr(
+        ia_client,
+        "S3_ENDPOINT",
+        f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+    )
+    yield fake
+    server.close()
+
+
+async def create_item(client: IAClient, paths: list[str], multipart: bool) -> None:
+    assert ia_client.S3_ENDPOINT.startswith(
+        "http://127.0.0.1:"
+    ), "must not hit the real IA"
+    await client.create_bucket(
+        bucket="nvgpu_test-item",
+        filepaths=paths,
+        meta_mediatype="software",
+        meta_title="Title",
+        meta_description="desc",
+        meta_collection="test_collection",
+        custom_metadata={"version": "17.1"},
+        multipart=multipart,
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_bucket(
+    fake_s3: FakeS3Server, tmp_path: pytest.TempPathFactory
+) -> None:
+    paths = []
+    for name, size in [("a.bin", 1000), ("b.bin", 2000)]:
+        path = tmp_path / name
+        path.write_bytes(b"x" * size)
+        paths.append(str(path))
+
+    await create_item(IAClient("key", "secret"), paths, multipart=False)
+
+    (method, target, headers), *uploads, delete = fake_s3.requests
+    placeholder = target.rsplit("/", 1)[1]
+    assert method == "PUT" and placeholder.startswith("ph_")
+    assert headers["x-archive-meta-version"] == "17.1"
+    assert headers["x-archive-meta01-collection"] == "test_collection"
+    assert sorted((m, t, h["content-length"]) for m, t, h in uploads) == [
+        ("PUT", "/nvgpu_test-item/a.bin", "1000"),
+        ("PUT", "/nvgpu_test-item/b.bin", "2000"),
+    ]
+    assert all("x-archive-meta-version" not in h for _, _, h in uploads)
+    assert delete[:2] == ("DELETE", f"/nvgpu_test-item/{placeholder}")
+    assert "content-length" not in delete[2] or delete[2]["content-length"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_create_bucket_multipart(
+    fake_s3: FakeS3Server, tmp_path: pytest.TempPathFactory
+) -> None:
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"x" * 9 * 1024**2)
+    client = IAClient("key", "secret", multipart_chunk_size=3 * 1024**2)
+
+    await create_item(client, [str(path)], multipart=True)
+
+    calls = [(m, t, h.get("content-length")) for m, t, h in fake_s3.requests]
+    assert calls[0][0] == "PUT" and "/ph_" in calls[0][1]
+    assert calls[1:5] == [
+        ("POST", "/nvgpu_test-item/big.bin?uploads", str(9 * 1024**2)),
+        *[
+            (
+                "PUT",
+                f"/nvgpu_test-item/big.bin?uploadId=upload-1&partNumber={n}",
+                str(3 * 1024**2),
+            )
+            for n in (1, 2, 3)
+        ],
+    ]
+    method, target, _ = calls[5]
+    assert (method, target) == ("POST", "/nvgpu_test-item/big.bin?uploadId=upload-1")
+    assert calls[6][0] == "DELETE" and "/ph_" in calls[6][1]
+    assert len(calls) == 7

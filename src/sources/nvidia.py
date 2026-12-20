@@ -102,7 +102,7 @@ class NvidiaWebPortal:
         try:
             await self._update_userinfo()
             return True
-        except (PortalError, aiohttp.ClientError, asyncio.TimeoutError, KeyError):
+        except Exception:  # any failure means the session can't be used
             return False
 
     async def _update_userinfo(self) -> None:
@@ -209,8 +209,8 @@ class NvidiaWebPortal:
             _logger.info("Email verification required.")
             try:
                 link = await self._wait_for_verification_link()
-            except PortalError:
-                _logger.warning("Email verification timeout. Try again anyway.")
+            except Exception as e:  # e.g. timeout or an IMAP error
+                _logger.warning(f"Email verification failed ({e}). Try again anyway.")
                 continue
             verification_page = await context.new_page()
             await verification_page.goto(link)
