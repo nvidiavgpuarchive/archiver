@@ -31,9 +31,24 @@ interactions with storage providers, and portal-like operations for organizing m
   without it Python's own zip check is used.
 - For `--sync-nvidia`: Playwright's Chromium (`uv run playwright install chromium`)
   and a Gmail account (IMAP) that receives the NVIDIA account's verification emails.
-  On NixOS Playwright's Chromium can't start; set `nvidia_portal.browser_executable`
-  to an installed Chrome or Chromium instead. If a login fails, a screenshot of the
-  page it stopped on is saved to `config/last-login-failure.png`.
+  On NixOS, Playwright's Chromium only starts inside the Nix dev shell (below);
+  outside it, set `nvidia_portal.browser_executable` to an installed Chrome or
+  Chromium instead. If a login fails, a screenshot of the page it stopped on is
+  saved to `config/last-login-failure.png`.
+
+### Nix / direnv
+
+`flake.nix` has a dev shell (Linux and macOS) with everything uv doesn't manage:
+uv, 7-Zip (`7z`), git and CA certificates (`SSL_CERT_FILE`). uv still installs
+Python 3.12 and the packages. On Linux the shell also sets `NIX_LD` and
+`NIX_LD_LIBRARY_PATH`, so on NixOS (with `programs.nix-ld.enable = true`) uv's
+Python and the Chromium from `uv run playwright install chromium` run as they
+are; `browser_executable` isn't needed there.
+
+```bash
+nix develop           # or, with direnv and nix-direnv: direnv allow
+uv sync
+```
 
 ### Installation
 

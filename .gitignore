@@ -254,3 +254,8 @@ CLAUDE.md
 # Local databases and backups (the real one lives in config/, already ignored)
 *.sqlite
 *.sqlite.bak
+
+# Nix / direnv
+.direnv/
+result
+result-*
