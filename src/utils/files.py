@@ -1,16 +1,18 @@
 """Filesystem helpers: project paths, safe filenames, cleanup, and zip checks."""
 
 import asyncio
+import logging
 import os
 import re
 import shutil
 import zipfile
+import zlib
 from pathlib import Path
 from typing import TextIO
 
-from errors import ArchiverError
-
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# Not logger.get_logger(): logger imports this module.
+_logger = logging.getLogger("archiver.files")
 
 
 def proj_path(relative_path: str) -> str:
@@ -80,9 +82,13 @@ def zip_list_files(zip_path: str) -> list[str]:
 
 
 async def zip_crc_ok(zip_path: str) -> bool:
-    """Test the archive's CRCs with 7-Zip (`7z t`), which must be installed."""
+    """
+    Test the archive's CRCs: with 7-Zip (`7z t`, fast) when it's installed,
+    otherwise with Python's zipfile (slower, and some compression methods it
+    can't read are passed with a warning rather than failed).
+    """
     if shutil.which("7z") is None:
-        raise ArchiverError("7z not found, please install it")
+        return await asyncio.to_thread(_zip_crc_ok_python, zip_path)
     try:
         process = await asyncio.create_subprocess_exec(
             "7z",
@@ -95,3 +101,14 @@ async def zip_crc_ok(zip_path: str) -> bool:
     except OSError:
         return False
     return "Everything is Ok" in stdout.decode(errors="replace")
+
+
+def _zip_crc_ok_python(zip_path: str) -> bool:
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            return z.testzip() is None  # testzip returns the first bad member
+    except NotImplementedError as e:  # e.g. Deflate64, which only 7-Zip reads
+        _logger.warning(f"Can't check '{zip_path}' without 7z ({e}); accepting it.")
+        return True
+    except (zipfile.BadZipFile, zlib.error, OSError, EOFError):  # corrupt
+        return False

@@ -1,7 +1,7 @@
 """
 End-to-end runs of the sync pipeline without touching the network: a fake
 source lists files served by a local HTTP server, and a fake Internet
-Archive client records uploads in memory. Needs 7z (for the zip CRC check).
+Archive client records uploads in memory.
 """
 
 import asyncio
@@ -9,7 +9,6 @@ import functools
 import hashlib
 import http.server
 import os
-import shutil
 import threading
 import zipfile
 from collections.abc import Iterator
@@ -33,8 +32,6 @@ from app_config import (
 from db import VerificationState
 from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
 from worker import Worker
-
-pytestmark = pytest.mark.skipif(shutil.which("7z") is None, reason="needs 7z")
 
 
 class FakeSource:

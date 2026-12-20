@@ -110,3 +110,31 @@ def test_use_system_ca_bundle(
     )
     tls.use_system_ca_bundle()
     assert os.environ["SSL_CERT_FILE"] == str(bundle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seven_zip", [True, False], ids=["7z", "python"])
+async def test_zip_crc_check(
+    seven_zip: bool, tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import zipfile
+
+    from utils import files
+
+    if seven_zip and shutil.which("7z") is None:
+        pytest.skip("needs 7z")
+    if not seven_zip:
+        monkeypatch.setattr(files.shutil, "which", lambda name: None)
+
+    good = tmp_path / "good.zip"
+    with zipfile.ZipFile(good, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("a.txt", "hello " * 10000)
+        z.writestr("b.bin", os.urandom(50000))
+    bad = tmp_path / "bad.zip"
+    data = bytearray(good.read_bytes())
+    data[300:340] = b"\x00" * 40  # damage compressed data of the first member
+    bad.write_bytes(bytes(data))
+
+    assert await files.zip_crc_ok(str(good))
+    assert not await files.zip_crc_ok(str(bad))

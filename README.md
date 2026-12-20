@@ -27,7 +27,8 @@ interactions with storage providers, and portal-like operations for organizing m
 
 - **Python 3.12** (`uv` installs it if needed).
 - [uv](https://github.com/astral-sh/uv) to manage the environment.
-- **7-Zip** (`7z` on the `PATH`), used to check downloaded zip files.
+- Optional: **7-Zip** (`7z` on the `PATH`) checks downloaded zip files faster;
+  without it Python's own zip check is used.
 - For `--sync-nvidia`: Playwright's Chromium (`uv run playwright install chromium`)
   and a Gmail account (IMAP) that receives the NVIDIA account's verification emails.
   On NixOS Playwright's Chromium can't start; set `nvidia_portal.browser_executable`
@@ -63,7 +64,7 @@ interactions with storage providers, and portal-like operations for organizing m
 ### Development
 
 ```bash
-uv run pytest           # the pipeline tests are skipped if 7z is missing
+uv run pytest
 uv run pre-commit install
 ```
 
