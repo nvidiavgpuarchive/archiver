@@ -11,10 +11,8 @@ from xml.etree import ElementTree
 
 import aiofiles
 import aiohttp
-from rich.pretty import pprint
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-import app_config
 import utils
 from logger import get_logger
 from utils import proj_path
@@ -280,7 +278,6 @@ class IAClient:
                     upload_id = tree.find("ns:UploadId", ns).text
                     return upload_id
 
-    # @retry(stop=stop_after_attempt(20), wait=wait_fixed(1))
     async def _multipart_upload_part(
         self,
         bucket: str,
@@ -320,7 +317,7 @@ class IAClient:
                                 f"{end - start}"
                             )
                             return resp.headers.get("ETag")
-            except Exception as e:
+            except Exception:
                 _logger.warning(
                     f"Multipart upload {filename} part {part_number} failed, trying."
                 )
@@ -412,9 +409,6 @@ class IAClient:
             num_chunks = math.ceil(total_size / chunk_size)
 
             for start, end in utils.divide_into_chunks(total_size, num_chunks):
-                # etag = await self._multipart_upload_part(
-                #     bucket, filename, upload_id, part_num, chunk
-                # )
                 etag = await self._multipart_upload_part(
                     bucket=bucket,
                     filepath=filepath,
@@ -465,49 +459,6 @@ class IAClient:
                     _logger.info(f"Successfully uploaded {filepath}.")
         return
 
-    async def download_file(
-        self,
-        bucket: str,
-        filename: str,
-        output_dir: str,
-        fast_get: bool = False,
-        attempts: int = 3,
-    ) -> str | None:
-        """
-        if fast_get is set to true, use ia web instead of s3. Maybe faster?
-        """
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
-        filepath = os.path.join(output_dir, filename)
-
-        url = (
-            f"https://s3.us.archive.org/{bucket}/{filename}"
-            if not fast_get
-            else (f"https://archive.org/download/" f"{bucket}/{filename}")
-        )
-
-        for _ in range(attempts):
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url, proxy=self._proxy) as resp:
-                        if resp.status >= 400:
-                            raise Exception(f"Bad status code {resp.status}")
-                        async with aiofiles.open(filepath, "wb") as f:
-                            async for chunk in resp.content.iter_chunked(n=1024 * 64):
-                                await f.write(chunk)
-                        return filepath
-            except Exception as e:
-                _logger.warning(
-                    f"Download '{bucket}/{filename}' failed: '{e}', retrying."
-                )
-        else:
-            utils.log_error_and_raise(
-                _logger,
-                f"Download '{bucket}/{filename}' failed after {attempts} " f"attempts.",
-            )
-            os.remove(filepath)
-            return None
-
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
     async def head_bucket(self, bucket: str) -> bool:
         """
@@ -519,27 +470,6 @@ class IAClient:
                 if resp.status == 404:
                     return False
                 return True
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
-    async def check_limits(self, bucket: str) -> dict[str, Any] | None:
-        """
-        Check limits does not need bucket to be pre-existing.
-        What matters:
-        resp["over_limit"] : int
-        resp["detail"]["limit_reason"] : str
-        """
-        url = (
-            f"https://s3.us.archive.org/?check_limit=1&"
-            f"accesskey={self._access_key}&bucket={bucket}"
-        )
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, proxy=self._proxy) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-                utils.log_error_and_raise(
-                    _logger, f"Check limits failed with status {resp.status}"
-                )
-                return None
 
     async def verify_bucket(
         self,
@@ -603,8 +533,6 @@ class IAClient:
                 _logger.debug(info)
             await asyncio.sleep(10)
         else:
-            # if empty_json:
-            #     return ["Bucket likely not found."]
             msg = f"Bucket '{bucket}' not ready after {timeout} seconds."
             _logger.debug(msg)
             raise Exception(msg)
@@ -648,24 +576,3 @@ class IAClient:
         async with aiofiles.open(tmp_path, mode="wb") as f:
             await f.write(random_text.encode("utf-8"))
         return tmp_path
-
-
-async def main() -> None:
-    # 1. Generate a 1GB dummy file
-    dummy_path = "/tmp/dummy.zip"
-
-    # 2. Upload it using multipart upload to the 'test_collection' bucket
-
-    config = app_config.load_config()
-    async with IAClient(
-        access_key=config.ia.s3_access_key,
-        secret_key=config.ia.s3_secret_key,
-    ) as client:
-        bucket = "nvgpu_NVIDIA-GRID-Windows-418.197.02-427.33.zip"
-        res = await client.get_info(bucket)
-        pprint(res)
-        return
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

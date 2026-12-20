@@ -1,11 +1,9 @@
-import asyncio
 import email
 from email.header import decode_header
 from typing import TypedDict
 
 import aioimaplib
 
-import app_config
 import utils
 from logger import get_logger
 
@@ -88,7 +86,7 @@ class GmailClient:
         try:
             await self._imap_client.select("inbox")
             return True
-        except Exception as e:
+        except Exception:
             return False
 
     async def search_for(
@@ -183,23 +181,3 @@ class GmailClient:
             "time": date_val.timestamp(),
             "body": body.strip(),
         }
-
-
-# test email out
-if __name__ == "__main__":
-
-    async def main() -> None:
-        config = app_config.load_config()
-        gmail_client = GmailClient(
-            config.imap.host,
-            config.imap.port,
-            config.imap.username,
-            config.imap.password,
-        )
-        await gmail_client.connect()
-        eids = await gmail_client.search_for("account@nvidia.com", unseen=False)
-        for mailbox, eid in eids:
-            data = await gmail_client.get_mail(eid, mailbox=mailbox)
-            data["body"] = None
-
-    asyncio.run(main())

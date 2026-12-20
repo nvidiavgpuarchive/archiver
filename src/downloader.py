@@ -137,7 +137,7 @@ class AsyncChunkDownloader:
                 continue
         else:
             _logger.warning(
-                f"Check if url supports range failed after 3 attempts, assume false."
+                "Check if url supports range failed after 3 attempts, assume false."
             )
             _logger.warning(f"Last exception: {last_exception}")
             return False
@@ -216,7 +216,6 @@ class AsyncChunkDownloader:
                 f"tino was : str{last_exception}",
             )
 
-        # self._support_range = True
         self._support_range = await self._is_url_supports_range()
 
     async def _basic_download(self, attempts: int = 3) -> str | None:
@@ -398,7 +397,3 @@ class AsyncChunkDownloader:
         traceback: object,
     ) -> None:
         await self.close()
-
-
-if __name__ == "__main__":
-    pass

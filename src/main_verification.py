@@ -29,7 +29,7 @@ class VerificationWorker:
         self._batch_size = batch_size
 
         self._config = app_config.load_config()
-        self._logger = get_logger(f"verification")
+        self._logger = get_logger("verification")
         self._state = WorkerState.IDLE
         self._task: asyncio.Task | None = None
         self._shutdown: asyncio.Event | None = None

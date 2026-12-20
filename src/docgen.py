@@ -534,8 +534,3 @@ class DocGen:
             "entry": most_recent_entry,
             "url": "/" + DocGen._get_detail_filepath(most_recent_entry),
         }
-
-
-if __name__ == "__main__":
-    docgen = DocGen(docdir="/tmp/doctest")
-    docgen.generate()

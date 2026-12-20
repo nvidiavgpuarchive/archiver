@@ -14,7 +14,6 @@ import aiohttp
 from playwright.async_api import BrowserContext, Page, TimeoutError, async_playwright
 from yarl import URL
 
-import app_config
 import utils
 from domain import DownloadInfo, MetaInfo
 from gmail_client import GmailClient
@@ -35,13 +34,11 @@ class NvidiaWebPortal:
         password: str,
         gmail_client: GmailClient,
         https_proxy: str | None = None,
-        remote_playwright_link: str | None = None,
     ) -> None:
         self._https_proxy = https_proxy
         self._username = username
         self._password = password
         self._gmail_client = gmail_client
-        self._remote_playwright_link = remote_playwright_link
 
         self._session: aiohttp.ClientSession | None = None
         self._userinfo: dict[str, Any] | None = None
@@ -151,17 +148,8 @@ class NvidiaWebPortal:
         proxy_options = None if not self._https_proxy else {"server": self._https_proxy}
 
         async with async_playwright() as p:
-            if self._remote_playwright_link:
-                browser = await p.chromium.connect(self._remote_playwright_link)
-                _logger.info(
-                    f"Connected to remote playwright instance "
-                    f"{self._remote_playwright_link}"
-                )
-            else:
-                browser = await p.chromium.launch(
-                    headless=not debug, proxy=proxy_options
-                )
-                _logger.info("Launched local playwright instance.")
+            browser = await p.chromium.launch(headless=not debug, proxy=proxy_options)
+            _logger.info("Launched local playwright instance.")
 
             context = await browser.new_context()
             page = await context.new_page()
@@ -276,7 +264,7 @@ class NvidiaWebPortal:
                     continue
 
                 # matched, delete the verification email and return
-                _logger.info(f"Verification email received.")
+                _logger.info("Verification email received.")
                 _logger.debug(matches[0])
                 await self._gmail_client.delete_mail(
                     mail_data["eid"], mailbox=mail_data["mailbox"]
@@ -349,83 +337,3 @@ async def playwright_wait_for_any(
         if finished_task.exception() is None:
             return tasks[finished_task]
     raise TimeoutError("Timeout, no url matches the criteria.")
-
-
-async def main() -> None:
-    config = app_config.load_config()
-    gmail_client = GmailClient(
-        config.imap.host,
-        config.imap.port,
-        config.imap.username,
-        config.imap.password,
-    )
-
-    portal = NvidiaWebPortal(
-        username=config.nvidia_portal.nvidia_username,
-        password=config.nvidia_portal.nvidia_password,
-        https_proxy=config.global_.https_proxy,
-        gmail_client=gmail_client,
-    )
-
-    connect_task = asyncio.create_task(gmail_client.connect())
-    await portal.login(debug=False)
-
-    metas = await portal.list_meta()
-
-    async def download_info_worker(
-        taskid: int, meta: MetaInfo, semaphore: asyncio.Semaphore
-    ) -> DownloadInfo | str:
-        async with semaphore:
-            _logger.info(f"{taskid} Fetching '{meta["description"]}'")
-            for _ in range(3):
-                try:
-                    download = await portal.get_download_url(meta["downloadId"])
-                    return download
-                except:
-                    continue
-
-            return ""
-
-    semaphore = asyncio.Semaphore(128)
-    # downloads.json: {downloadId: {MetaInfo, DownloadInfo}}
-
-    while True:
-        existing_downloads = {}
-        if os.path.exists(utils.proj_path("config/downloads.json")):
-            with open(utils.proj_path("config/downloads.json"), "r") as f:
-                existing_downloads = json.loads(f.read())
-
-        missing_metas = [
-            meta for meta in metas if meta["downloadId"] not in existing_downloads
-        ]
-
-        if not missing_metas:
-            _logger.info("The downloads.json is complete!")
-            return
-        else:
-            _logger.warning(
-                f"Starting a new iteration, {len(missing_metas)} entries left to download."
-            )
-
-        missing_infos = await asyncio.gather(
-            *(
-                download_info_worker(taskid, meta, semaphore)
-                for taskid, meta in enumerate(missing_metas)
-            )
-        )
-
-        downloads = existing_downloads | {
-            meta["downloadId"]: {
-                "meta": meta,
-                "info": {k: v for k, v in info.items() if k != "cookies"},
-            }
-            for meta, info in zip(missing_metas, missing_infos)
-            if info
-        }
-
-        with open(utils.proj_path("config/downloads.json"), "w") as f:
-            f.write(json.dumps(downloads, indent=4, default=str))
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

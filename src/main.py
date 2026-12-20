@@ -165,13 +165,13 @@ async def main_loop(
         # mainloop lazy
         if not is_worker_idle():
             if next(timer):
-                _logger.info(f"No idle workers, standby.")
+                _logger.info("No idle workers, standby.")
             continue
 
         state_cnt = await asyncio.to_thread(db.get_states_count)
         meta_cnt = await asyncio.to_thread(db.get_meta_count)
         if state_cnt[VerificationState.COMPLETE] >= meta_cnt:  # all tasks done
-            _logger.info(f"All tasks verified, quitting.")
+            _logger.info("All tasks verified, quitting.")
             break
         elif (
             state_cnt[VerificationState.COMPLETE]
@@ -230,28 +230,6 @@ async def main_loop(
                         return archive.meta.to_json()
 
                 return None
-
-        #                 if state_cnt[VerificationState.INCOMPLETE]:
-        #                     meta_json = (
-        #                         select(
-        #                             a
-        #                             for a in ArchiveEntry
-        #                             if a.verificationState == VerificationState.INCOMPLETE
-        #                         )
-        #                         .first()
-        #                         .meta.to_json()
-        #                     )
-        #                 else:
-        #                     meta_json = (
-        #                         select(
-        #                             m
-        #                             for m in DriverMeta
-        #                             if not ArchiveEntry.select(lambda a: a.meta == m)
-        #                         )
-        #                         .first()
-        #                         .to_json()
-        #                     )
-        #             return meta_json
 
         try:
             meta_json = await asyncio.to_thread(_db_task)
@@ -316,11 +294,6 @@ def parse_arguments() -> argparse.ArgumentParser:
         metavar="FILENAME",
         help="Initiate db from dumped json file.",
     )
-    # group.add_argument(
-    #     "--verify-ia",
-    #     action="store_true",
-    #     help="Mark all entry status to pending, and start the verification process.",
-    # )
     return parser
 
 

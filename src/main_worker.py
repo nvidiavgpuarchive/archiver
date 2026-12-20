@@ -219,15 +219,11 @@ class Worker:
         # CRC verification for zip files
         if main_filepath.endswith(".zip"):
             if not await utils.zip_verify_crc(main_filepath):
-                self._logger.warning(
-                    f"CRC checksum failed, {
-                                     main_filepath} corrupted."
-                )
+                self._logger.warning(f"CRC checksum failed, {
+                                     main_filepath} corrupted.")
                 return False
-            self._logger.info(
-                f"CRC checksum passed. '{
-                              main_filename}' is good."
-            )
+            self._logger.info(f"CRC checksum passed. '{
+                              main_filename}' is good.")
 
         return True
 
@@ -300,10 +296,8 @@ class Worker:
                 )
 
                 if not badlist:
-                    self._logger.info(
-                        f"Bucket '{
-                            identifier}' already exists on IA, skipping upload"
-                    )
+                    self._logger.info(f"Bucket '{
+                            identifier}' already exists on IA, skipping upload")
                     return True
 
                 # Upload using pre-allocated identifier
@@ -389,7 +383,7 @@ class Worker:
             return result
         else:
             utils.log_error_and_raise(
-                self._logger, f"Failed to create unique identifier for task"
+                self._logger, "Failed to create unique identifier for task"
             )
 
     async def _update_db_on_complete(
@@ -419,10 +413,8 @@ class Worker:
                     archive_entry.verificationState = VerificationState.NOT_VERIFIED
                     archive_entry.lastAttemptAt = None
                 else:
-                    self._logger.error(
-                        f"Archive entry {
-                            identifier} not found during completion"
-                    )
+                    self._logger.error(f"Archive entry {
+                            identifier} not found during completion")
 
         await asyncio.to_thread(_db_update)
         self._logger.info(f"ArchiveEntry '{identifier}' updated in db.")

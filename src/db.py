@@ -141,8 +141,6 @@ class ArchiveEntry(db.Entity):
         }
 
 
-# Initialize the database (SQLite example)
-# Initialize the database (SQLite example)
 db.bind(provider="sqlite", filename=utils.proj_path("config/db.sqlite"), create_db=True)
 db.generate_mapping(create_tables=True)
 
@@ -243,46 +241,3 @@ def load_from_json(json_filepath: str) -> None:
         commit()
         _logger.debug(f"Loaded '{k}' to db.")
     _logger.info(f"Loaded {len(json_data)} entries from json.")
-
-
-async def __debug_remove_404_entires() -> None:
-    """
-    Removes entries and associated files from db if head bucket returns 404
-    :return:
-    """
-    with db_session:
-        ar = select(
-            a
-            for a in ArchiveEntry
-            if a.verificationState == VerificationState.INCOMPLETE
-        )[:]
-
-        import app_config
-        from ia import IAClient
-
-        config = app_config.load_config()
-        async with IAClient(
-            access_key=config.ia.s3_access_key,
-            secret_key=config.ia.s3_secret_key,
-        ) as client:
-            for a in ar:
-                bucket = a.identifier
-                if not await client.head_bucket(bucket):
-                    for file in a.files:
-                        file.delete()
-                    a.delete()
-                    print(f"{bucket} deleted from db.")
-                else:
-                    print(f"Won't delete {bucket}")
-
-
-async def main() -> None:
-    pass
-
-
-# with open()
-# Example usage
-if __name__ == "__main__":
-    import asyncio
-
-    asyncio.run(main())

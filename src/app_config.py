@@ -13,7 +13,6 @@ class GlobalConfig:
     download_dir: str
     https_proxy: str
     num_workers: int
-    num_tasks: int
 
 
 @dataclass(frozen=True)
@@ -42,7 +41,6 @@ class IAConfig:
     bucket_prefix: str
     collection: str
     common_description: str
-    force_uploading: bool
     use_proxy: bool
 
 
@@ -90,7 +88,6 @@ def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
             download_dir=global_config["download_dir"],
             https_proxy=global_config["https_proxy"],
             num_workers=global_config["num_workers"],
-            num_tasks=global_config["num_tasks"],
         ),
         nvidia_portal=NvidiaPortalConfig(
             nvidia_username=nvidia_portal_config["nvidia_username"],
@@ -109,7 +106,6 @@ def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
             bucket_prefix=ia_config["bucket_prefix"],
             collection=ia_config["collection"],
             common_description=ia_config["common_description"],
-            force_uploading=ia_config["force_uploading"],
             use_proxy=ia_config["use_proxy"],
         ),
         aws_s3=AwsS3Config(

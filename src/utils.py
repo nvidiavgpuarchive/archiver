@@ -3,13 +3,11 @@ import asyncio
 import gc
 import hashlib
 import html
-import inspect
 import logging
 import os
 import re
 import shutil
 import socket
-import sys
 import threading
 import time
 import types
@@ -98,47 +96,8 @@ async def zip_verify_crc(zippath: str) -> bool:
         stdout_text = stdout.decode()
         # Optional: stderr_text = stderr.decode()
         return "Everything is Ok" in stdout_text
-    except Exception as e:
+    except Exception:
         return False
-
-
-async def zip_decompress(zippath: str, dest_folder: str) -> list[str]:
-    """
-    Decompresses a zip file using 7-zip asynchronously into the specified destination folder.
-    """
-
-    if shutil.which("7z") is None:
-        raise Exception("7z not found, please install it.")
-
-    # Ensure destination folder exists
-    os.makedirs(dest_folder, exist_ok=True)
-
-    try:
-        # Execute 7-zip extraction command asynchronously
-        process = await asyncio.create_subprocess_exec(
-            "7z",
-            "x",
-            zippath,
-            f"-o{dest_folder}",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        stdout, stderr = await process.communicate()
-
-        if process.returncode != 0:
-            raise Exception(f"7z extraction failed: {stderr.decode().strip()}")
-
-        # Collect file paths of extracted files
-        decompressed_files = []
-        for root, _, files in os.walk(dest_folder):
-            for file in files:
-                decompressed_files.append(os.path.abspath(os.path.join(root, file)))
-
-        return decompressed_files
-
-    except Exception as e:
-        raise Exception(f"Async extraction failed: {e}")
 
 
 def check_non_exist(filepaths: list[str]) -> list[str]:
@@ -252,7 +211,7 @@ async def is_link_alive(
         ) as session:
             async with session.head(url, allow_redirects=True, proxy=proxy) as resp:
                 return resp.status == 200
-    except Exception as e:
+    except Exception:
         # Could log the exception here if desired
         return False
 
@@ -268,24 +227,6 @@ async def async_hash(
                 break
             hashis.update(chunk)
     return hashis.hexdigest()
-
-
-async def async_multihash(
-    filepath: str, hashfuncs: list[Callable[[], Any]], bufsize: int = 1024**2
-) -> dict[str, str]:
-    """
-    Compute mulitple hashes at once, more efficient than calling async_hash multiple times.
-    await asyicio.to_thread(...)
-    """
-    hashiss = [hashfunc() for hashfunc in hashfuncs]
-    async with aiofiles.open(filepath, "rb") as f:
-        while True:
-            chunk = await f.read(bufsize)
-            if not chunk:
-                break
-            for i in hashiss:
-                i.update(chunk)
-    return {i.name: i.hexdigest() for i in hashiss}
 
 
 def sync_multihash(filepath: str, hashfuncs: list[Callable[[], Any]]) -> dict[str, str]:
@@ -431,10 +372,6 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def is_console_interactive() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
-
-
 def count_active_coroutines() -> int:
     """
     Returns the number of coroutine objects currently tracked by the garbage collector.
@@ -449,13 +386,6 @@ def get_memory_usage() -> int:
     process = psutil.Process(os.getpid())
     mem_bytes = process.memory_info().rss  # Resident Set Size: memory in RAM
     return mem_bytes
-
-
-def where_am_i() -> tuple[str, int]:
-    frame = inspect.currentframe().f_back
-    filename = frame.f_code.co_filename
-    line_number = frame.f_lineno
-    return (filename, line_number)
 
 
 ## Data Formatting
