@@ -25,35 +25,62 @@ interactions with storage providers, and portal-like operations for organizing m
 
 ### Prerequisites
 
-- **Python 3.12.8** is required.
-- macOS Sonoma (aarch64) recommended for maximum compatibility.
-- [uv package manager](https://github.com/astral-sh/uv), which is compatible with `poetry` CLI syntax.  
-  (If you don't have `uv`, please [see the docs](https://github.com/astral-sh/uv#getting-started))
+- **Python 3.12** (`uv` installs it if needed).
+- [uv](https://github.com/astral-sh/uv) to manage the environment.
+- **7-Zip** (`7z` on the `PATH`), used to check downloaded zip files.
+- For `--sync-nvidia`: Playwright's Chromium (`uv run playwright install chromium`)
+  and a Gmail account (IMAP) that receives the NVIDIA account's verification emails.
 
 ### Installation
 
-1. **Clone the Repository**
+1. **Clone the repository**
     ```bash
     git clone <your-repo-url>
     cd <your-repo-directory>
     ```
 
-2. **Install Dependencies**
+2. **Install dependencies** (including the development tools)
     ```bash
-    uv install
-    # or to only install dependencies
     uv sync
     ```
 
-3. **Configuration**  
-   Rename the `config.example/` dir into `config/` and edit it 
+3. **Configuration**
+   Copy `config.example/` to `config/` and fill in `config/config.yaml`.
+   The database (`config/db.sqlite`), saved login cookies and the log
+   (`config/lastlog.txt`) are also kept in `config/`, which git ignores.
 
-
-4. **Running the Application**
+4. **Running**
     ```bash
-    uv run python main.py --help 
+    uv run python src/main.py --help
+    uv run python src/main.py --sync-nvidia      # archive the NVIDIA portal's files
+    uv run python src/main.py --sync-aws         # archive the cloud gaming drivers
+    uv run python src/main.py --docgen ../index  # regenerate the published index
     ```
 
-### Database migration 
+### Development
 
-Db schema could change after code is updated, but most changes can be solved automatically by dumping to json (from old ver.) and reimport the json (in the new ver.) 
+```bash
+uv run pytest           # the pipeline tests are skipped if 7z is missing
+uv run pre-commit install
+```
+
+### Code layout
+
+| Module | What it does |
+|---|---|
+| `src/main.py` | Command line |
+| `src/app.py` | A sync run: the main loop that feeds the workers |
+| `src/sources/` | Where drivers come from: the NVIDIA portal and the AWS S3 bucket |
+| `src/worker.py` | Download, check, hash and upload one driver |
+| `src/verifier.py` | Confirm uploads on the Internet Archive |
+| `src/db.py` | Database models and all queries |
+| `src/downloader.py`, `src/ia_client.py` | Chunked HTTP downloads; Internet Archive uploads |
+| `src/docgen.py`, `templates/` | The published Markdown index |
+| `src/tui.py`, `src/logger.py` | Terminal display and logging |
+
+### Database migration
+
+The database schema can change when the code is updated. Most changes can be
+handled by dumping to JSON with the old version (`--dump-json`) and loading
+that JSON into a new, empty database with the new version (`--load-json`).
+Only verified (COMPLETE) entries are dumped.
