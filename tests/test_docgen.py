@@ -144,6 +144,12 @@ def test_generate_small_site(empty_db: None, tmp_path: pytest.TempPathFactory) -
     french = (site / "README.fr.md").read_text()
     assert "## À propos" in french and "**Français**" in french
     assert "/i18n/fr/index/" in french  # its links stay in French
+    # The web search opens in the README's language.
+    assert "(https://nvidiavgpuarchive.github.io/#fr)" in french
+    assert (
+        "(https://nvidiavgpuarchive.github.io/#ru)"
+        in (site / "README.ru.md").read_text()
+    )
     for language in docgen.LANGUAGES[1:]:
         assert len(os.listdir(site / "i18n" / language.code / "details")) == 3
     detail = next((site / "i18n" / "fr" / "details").iterdir()).read_text()

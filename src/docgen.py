@@ -133,7 +133,7 @@ LANGUAGES = [
     Language("zh-CN", "简体中文", "#zh-Hans"),
     Language("fr", "Français", "#fr"),
     Language("es", "Español", "#es"),
-    Language("ru", "Русский"),
+    Language("ru", "Русский", "#ru"),
 ]
 
 
