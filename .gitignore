@@ -259,3 +259,6 @@ CLAUDE.md
 .direnv/
 result
 result-*
+
+# Claude Code agent worktrees
+.claude/

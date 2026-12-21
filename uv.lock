@@ -95,6 +95,7 @@ dependencies = [
     { name = "rich" },
     { name = "rich-argparse" },
     { name = "tenacity" },
+    { name = "yarl" },
 ]
 
 [package.dev-dependencies]
@@ -120,6 +121,7 @@ requires-dist = [
     { name = "rich", specifier = "==15.0.0" },
     { name = "rich-argparse", specifier = "==1.8.0" },
     { name = "tenacity", specifier = "==9.2.1" },
+    { name = "yarl", specifier = "==1.25.1" },
 ]
 
 [package.metadata.requires-dev]

@@ -14,6 +14,7 @@ dependencies = [
     "rich==15.0.0",
     "rich-argparse==1.8.0",
     "tenacity==9.2.1",
+    "yarl==1.25.1",  # imported directly by sources/nvidia.py
 ]
 
 [dependency-groups]
