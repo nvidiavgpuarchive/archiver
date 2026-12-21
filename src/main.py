@@ -72,9 +72,9 @@ def main() -> int:
 
     try:
         if args.sync_nvidia or args.sync_aws:
-            config = app_config.load_config()
+            config = app_config.LiveConfig.from_file()
             source = make_source(
-                SOURCE_NVIDIA if args.sync_nvidia else SOURCE_AWS_S3, config
+                SOURCE_NVIDIA if args.sync_nvidia else SOURCE_AWS_S3, config.current
             )
             asyncio.run(run_sync(source, config))
         elif args.docgen:

@@ -3,7 +3,8 @@ A sync run: archive everything one source offers.
 
 The main loop keeps the workers fed with one driver at a time from the
 source while the verifier confirms finished uploads, until every driver is
-verified or the user presses Ctrl+C:
+verified or the user presses Ctrl+C. Saving config/config.yaml meanwhile
+applies the settings that can change while running (see app_config):
 
     source ──next_task──> queue ──> workers ──NOT_VERIFIED──> verifier ──> COMPLETE
                                        └── failure: INCOMPLETE, retried later
@@ -18,7 +19,7 @@ from datetime import datetime
 from types import FrameType
 
 import db
-from app_config import AppConfig
+from app_config import AppConfig, LiveConfig
 from db import VerificationState
 from domain import SOURCE_AWS_S3, SOURCE_NVIDIA, QueueItem
 from gmail_client import GmailClient
@@ -31,7 +32,7 @@ from tui import TerminalUI
 from utils.files import remove_dir
 from utils.timing import Every
 from verifier import Verifier
-from worker import Worker
+from worker import WorkerPool
 
 _logger = get_logger(__name__)
 
@@ -61,15 +62,16 @@ def make_source(name: str, config: AppConfig) -> Source:
 
 async def run_sync(
     source: Source,
-    config: AppConfig,
+    live_config: LiveConfig,
     uploader: IAClient | None = None,
     verifier_client: IAClient | None = None,
     verify_every: int = 10,
 ) -> None:
     """
     Archive everything `source` offers. `uploader` and `verifier_client`
-    default to real Internet Archive clients built from `config`.
+    default to real Internet Archive clients built from the config.
     """
+    config = live_config.current
     download_dir = config.global_.download_dir
     if not os.path.exists(download_dir):
         os.mkdir(download_dir)
@@ -84,6 +86,7 @@ async def run_sync(
             https_proxy=config.global_.https_proxy if config.ia.use_proxy else None,
             max_connections=config.ia.max_connections,
             connections_per_file=config.ia.connections_per_file,
+            ignore_slowdowns=config.ia.ignore_slowdowns,
         )
     if verifier_client is None:
         verifier_client = IAClient("", "", https_proxy=config.global_.https_proxy)
@@ -99,12 +102,21 @@ async def run_sync(
     await ui.start()
 
     queue: asyncio.Queue[QueueItem] = asyncio.Queue()
-    workers = [
-        await Worker(i, queue, config, uploader).start()
-        for i in range(config.global_.num_workers)
-    ]
-    ui.show_workers(workers)
+    workers = WorkerPool(queue, live_config, uploader)
+    await workers.resize(config.global_.num_workers)
+    ui.show_workers(workers.workers)
     verifier = await Verifier(verifier_client, delay=verify_every).start()
+
+    async def apply_config(new: AppConfig) -> None:
+        await uploader.set_limits(
+            new.ia.max_connections,
+            new.ia.connections_per_file,
+            new.ia.ignore_slowdowns,
+        )
+        await workers.resize(new.global_.num_workers)
+
+    live_config.on_change(apply_config)
+    config_watch = asyncio.create_task(live_config.watch(shutdown))
 
     try:
         await _log_in_and_sync(source)
@@ -115,7 +127,8 @@ async def run_sync(
     finally:
         ui.set_status("Stopping", "dark_orange3")
         shutdown.set()
-        await asyncio.gather(*(worker.stop() for worker in workers))
+        await workers.stop()
+        await config_watch
         await verifier.stop()
         await ui.stop()
         await source.close()
@@ -137,7 +150,7 @@ async def _log_in_and_sync(source: Source) -> None:
 async def _feed_workers(
     source: Source,
     queue: asyncio.Queue[QueueItem],
-    workers: list[Worker],
+    workers: WorkerPool,
     shutdown: asyncio.Event,
 ) -> None:
     """Whenever a worker is free, queue the next driver; return once all are verified."""
@@ -151,7 +164,7 @@ async def _feed_workers(
         if login_check.due() and not await source.is_logged_in():
             await _log_in_and_sync(source)
 
-        if not any(worker.is_idle() for worker in workers):
+        if not workers.any_idle():
             if status_log.due():
                 _logger.debug("No idle workers, standby.")
             continue

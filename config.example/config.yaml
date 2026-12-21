@@ -1,3 +1,5 @@
+# While a sync runs, saving this file applies num_workers, num_chunks and the
+# ia settings below except the keys and use_proxy; the rest need a restart.
 global:
   download_dir: "/tmp/testdir"
   https_proxy: ""
@@ -32,8 +34,12 @@ ia:
     <hr>
   use_proxy: False # using proxy may cause frequent large file upload timeout
   # Each upload connection to IA runs at roughly 1 MB/s, so these set the upload speed:
-  max_connections: 32 # upload connections at once, across all workers; lowered automatically when IA says SlowDown
+  max_connections: 32 # upload connections at once, across all workers
   connections_per_file: 8 # how many parts of one large file upload at once
+  # When IA is busy it answers 503 SlowDown; the refused part is retried either way.
+  # false: a part refused 3 times in a row also lowers max_connections for a while.
+  # true: never lower it.
+  ignore_slowdowns: false
 
 aws_s3:
   linux_json_path: "config/gamingdrivers/linux.json"

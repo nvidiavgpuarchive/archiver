@@ -74,6 +74,7 @@ class AdaptiveLimit:
     seconds, since one overload makes many requests fail at once). Every
     `grow_after` seconds without a slow-down, the limit grows by one, up to
     `maximum`. Lowering it doesn't interrupt requests already in flight.
+    set_maximum() changes the maximum and starts again from it.
     """
 
     def __init__(
@@ -85,6 +86,7 @@ class AdaptiveLimit:
         on_change: Callable[[int, int], None] | None = None,
     ) -> None:
         self.maximum = maximum
+        self._floor = minimum
         self.minimum = min(minimum, maximum)
         self.current = maximum
         self._cooldown = cooldown
@@ -105,6 +107,13 @@ class AdaptiveLimit:
         async with self._condition:
             self._in_use -= 1
             self._grow_if_calm()
+            self._condition.notify_all()
+
+    async def set_maximum(self, maximum: int) -> None:
+        async with self._condition:
+            self.maximum = self.current = maximum
+            self.minimum = min(self._floor, maximum)
+            self._last_change = time.monotonic()
             self._condition.notify_all()
 
     def slow_down(self) -> None:

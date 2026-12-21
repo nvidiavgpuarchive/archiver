@@ -27,11 +27,12 @@ from app_config import (
     GlobalConfig,
     IAConfig,
     ImapConfig,
+    LiveConfig,
     NvidiaPortalConfig,
 )
 from db import VerificationState
 from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
-from worker import Worker
+from worker import Worker, WorkerPool
 
 
 class FakeSource:
@@ -109,9 +110,15 @@ def make_zip(folder: str, name: str) -> str:
     return path
 
 
-def make_config(download_dir: str) -> AppConfig:
+def make_config(download_dir: str, num_workers: int = 2) -> LiveConfig:
+    return LiveConfig(make_settings(download_dir, num_workers))
+
+
+def make_settings(download_dir: str, num_workers: int = 2) -> AppConfig:
     return AppConfig(
-        global_=GlobalConfig(download_dir=download_dir, https_proxy="", num_workers=2),
+        global_=GlobalConfig(
+            download_dir=download_dir, https_proxy="", num_workers=num_workers
+        ),
         nvidia_portal=NvidiaPortalConfig("", ""),
         downloader=DownloaderConfig(num_chunks=4),
         imap=ImapConfig("", 0, "", ""),
@@ -233,3 +240,27 @@ async def test_corrupt_zip_is_not_uploaded(
 
     assert db.get_states_count()[VerificationState.INCOMPLETE] == 1
     assert ia.items == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_pool_grows_and_retires_idle_workers(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    pool = WorkerPool(queue, make_config(str(tmp_path)), FakeIAClient())
+    shown = pool.workers  # what the status bar holds on to
+
+    await pool.resize(2)
+    await pool.resize(5)
+    assert len(shown) == 5
+    assert [w._worker_id for w in shown] == [0, 1, 2, 3, 4]
+
+    await pool.resize(3)
+    assert len(shown) == 3
+    retired = pool._retiring
+    await asyncio.wait_for(
+        asyncio.gather(*(w._task for w in retired if w._task)), timeout=5
+    )  # idle workers stop on their own within a second
+    assert all(not w.is_idle() and not w.is_active() for w in retired)
+
+    await pool.stop()

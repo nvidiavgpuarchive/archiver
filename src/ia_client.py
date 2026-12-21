@@ -53,6 +53,13 @@ UPLOAD_TIME_MARGIN = 120  # seconds
 # Completing a multipart upload makes IA assemble the file, which can be slow.
 MULTIPART_COMPLETE_TIMEOUT = 30 * 60  # seconds
 
+# IA answers 503 SlowDown now and then when it's busy, and the retried
+# request usually gets through. Only a part refused this many times in a row
+# lowers the connection limit, which then grows back by one connection every
+# CONNECTION_REGROW_AFTER seconds.
+SLOWDOWN_STRIKES = 3
+CONNECTION_REGROW_AFTER = 10  # seconds
+
 # Metadata keys that create_bucket() takes as parameters.
 _REQUIRED_METADATA_KEYS = [
     "identifier",
@@ -154,9 +161,11 @@ class IAClient:
     Share one client between all workers: it limits how many upload
     connections are open at once. IA serves each connection at about 1 MB/s,
     so that limit sets the total upload speed. It starts at `max_connections`,
-    drops when IA answers 503 SlowDown (too many requests in flight; IA
-    doesn't publish the number) and creeps back up while IA is happy.
+    drops when IA keeps answering 503 SlowDown to the same part (too many
+    requests in flight; IA doesn't publish the number) unless
+    `ignore_slowdowns`, and grows back while IA is happy.
     A large file uploads up to `connections_per_file` of its parts at once.
+    set_limits() changes all three while running.
     Leave the keys empty for read-only use (get_info, verify_bucket).
     """
 
@@ -170,15 +179,19 @@ class IAClient:
         multipart_chunk_size: int = MULTIPART_PART_SIZE,
         max_connections: int = 32,
         connections_per_file: int = 8,
+        ignore_slowdowns: bool = False,
     ) -> None:
         self._access_key = access_key
         self._secret_key = secret_key
         self._proxy = https_proxy
         self._multipart_chunk_size = multipart_chunk_size
         self._connections_per_file = connections_per_file
+        self._ignore_slowdowns = ignore_slowdowns
 
         self._connection_limit = AdaptiveLimit(
-            max_connections, on_change=_log_connection_limit_change
+            max_connections,
+            grow_after=CONNECTION_REGROW_AFTER,
+            on_change=_log_connection_limit_change,
         )
         self._authorization = f"LOW {access_key}:{secret_key}"
         self._default_headers = {
@@ -186,6 +199,15 @@ class IAClient:
             "x-archive-interactive-priority": "1",
             "authorization": self._authorization,
         }
+
+    async def set_limits(
+        self, max_connections: int, connections_per_file: int, ignore_slowdowns: bool
+    ) -> None:
+        """New limits; files already uploading keep their connections_per_file."""
+        if max_connections != self._connection_limit.maximum:
+            await self._connection_limit.set_maximum(max_connections)
+        self._connections_per_file = connections_per_file
+        self._ignore_slowdowns = ignore_slowdowns
 
     # Reading
     ##
@@ -422,6 +444,7 @@ class IAClient:
         url = f"{S3_ENDPOINT}/{bucket}/{filename}?uploadId={upload_id}&partNumber={part_number}"
         headers = {**self._default_headers, "Content-Length": str(end - start)}
 
+        refusals_in_a_row = 0
         for attempt in range(1, attempts + 1):
             try:
                 async with aiohttp.ClientSession(
@@ -447,8 +470,13 @@ class IAClient:
                     f"Multipart upload {filename} part {part_number} failed "
                     f"(attempt {attempt}/{attempts}): {type(e).__name__}: {e}"
                 )
+                refusals_in_a_row = (
+                    refusals_in_a_row + 1 if isinstance(e, SlowDownError) else 0
+                )
+                if refusals_in_a_row >= SLOWDOWN_STRIKES and not self._ignore_slowdowns:
+                    self._connection_limit.slow_down()
                 if attempt < attempts:
-                    await asyncio.sleep(min(2**attempt, 60))
+                    await asyncio.sleep(_retry_delay(attempt))
         raise UploadError(
             f"Part {part_number} of '{filename}' failed {attempts} times."
         )
@@ -498,15 +526,13 @@ class IAClient:
 
     async def _check(self, resp: aiohttp.ClientResponse, what: str) -> None:
         """
-        Raise UploadError for an error response. A 503 SlowDown (too many
-        requests in flight) also lowers the connection limit and raises
-        SlowDownError.
+        Raise UploadError for an error response, SlowDownError for a 503
+        SlowDown (too many requests in flight).
         """
         if resp.status < 400:
             return
         text = await resp.text()
         if resp.status == 503 and "SlowDown" in text:
-            self._connection_limit.slow_down()
             raise SlowDownError(f"{what}: IA asked to slow down (503 SlowDown)")
         raise UploadError(f"{what} failed with status {resp.status}: {text[:300]}")
 
@@ -556,8 +582,13 @@ async def generate_placeholder() -> str:
     return path
 
 
+def _retry_delay(attempt: int) -> float:
+    """Seconds to wait before retrying a part after its `attempt`-th failure."""
+    return min(2**attempt, 60)
+
+
 def _log_connection_limit_change(old: int, new: int) -> None:
     if new < old:
-        _logger.info(f"IA asked to slow down: upload connections {old} -> {new}")
+        _logger.info(f"IA keeps asking to slow down: upload connections {old} -> {new}")
     else:
         _logger.info(f"No slow-downs lately: upload connections {old} -> {new}")

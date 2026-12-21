@@ -90,9 +90,10 @@ class FakeS3Server:
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict[str, str]]] = []
-        # Request targets to misbehave on, once each: "fail" answers 500,
-        # "hang" never answers.
-        self.misbehave: dict[str, str] = {}
+        # Request targets to misbehave on, once each (or once per entry of a
+        # list): "fail" answers 500, "hang" never answers, "slowdown" answers
+        # 503 SlowDown.
+        self.misbehave: dict[str, str | list[str]] = {}
         self.part_delay = 0.0  # seconds each part upload takes
         self.parts_in_flight = 0
         self.max_parts_in_flight = 0
@@ -123,9 +124,13 @@ class FakeS3Server:
             await asyncio.sleep(self.part_delay)
             self.parts_in_flight -= 1
 
-        for pattern, how in list(self.misbehave.items()):
+        for pattern, hows in list(self.misbehave.items()):
             if pattern in target:
-                del self.misbehave[pattern]
+                how, *rest = hows if isinstance(hows, list) else [hows]
+                if rest:
+                    self.misbehave[pattern] = rest
+                else:
+                    del self.misbehave[pattern]
                 if how == "hang":
                     await asyncio.sleep(3600)
                 if how == "slowdown":
@@ -324,17 +329,43 @@ async def test_parts_upload_in_parallel_within_limits(
 
 
 @pytest.mark.asyncio
-async def test_slowdown_lowers_the_connection_limit(
-    fake_s3: FakeS3Server, tmp_path: pytest.TempPathFactory
+@pytest.mark.parametrize(
+    "refusals, ignore_slowdowns, expected_limit",
+    [(1, False, 16), (2, False, 16), (3, False, 12), (3, True, 16)],
+)
+async def test_repeated_slowdowns_lower_the_connection_limit(
+    refusals: int,
+    ignore_slowdowns: bool,
+    expected_limit: int,
+    fake_s3: FakeS3Server,
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(ia_client, "_retry_delay", lambda attempt: 0)
     path = tmp_path / "big.bin"
     path.write_bytes(b"x" * 9 * 1024**2)
-    fake_s3.misbehave = {"partNumber=2": "slowdown"}
+    fake_s3.misbehave = {"partNumber=2": ["slowdown"] * refusals}
     client = IAClient(
-        "key", "secret", multipart_chunk_size=3 * 1024**2, max_connections=16
+        "key",
+        "secret",
+        multipart_chunk_size=3 * 1024**2,
+        max_connections=16,
+        ignore_slowdowns=ignore_slowdowns,
     )
 
     await create_item(client, [str(path)], multipart=True)
 
-    assert client._connection_limit.current == 12
+    assert client._connection_limit.current == expected_limit
     assert len(fake_s3.complete_bodies) == 1  # the upload still completed
+
+
+@pytest.mark.asyncio
+async def test_set_limits_while_running() -> None:
+    client = IAClient("key", "secret", max_connections=16, connections_per_file=4)
+    client._connection_limit.slow_down()
+    assert client._connection_limit.current == 12
+
+    await client.set_limits(24, 2, ignore_slowdowns=True)
+    assert client._connection_limit.maximum == client._connection_limit.current == 24
+    assert client._connections_per_file == 2
+    assert client._ignore_slowdowns

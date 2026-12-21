@@ -19,7 +19,7 @@ import tempfile
 from enum import Enum
 
 import db
-from app_config import AppConfig
+from app_config import LiveConfig
 from domain import QueueItem
 from downloader import AsyncChunkDownloader
 from errors import ArchiverError, DownloadError
@@ -53,7 +53,7 @@ class Worker:
         self,
         worker_id: int,
         queue: asyncio.Queue,
-        config: AppConfig,
+        config: LiveConfig,
         ia_client: IAClient,
     ) -> None:
         self._worker_id = worker_id
@@ -65,6 +65,7 @@ class Worker:
         self._state = WorkerState.IDLE
         self._task: asyncio.Task | None = None
         self._shutdown = asyncio.Event()
+        self._retiring = False
 
     def is_idle(self) -> bool:
         return self._state == WorkerState.IDLE
@@ -77,6 +78,10 @@ class Worker:
         self._task = asyncio.create_task(self._run())
         return self
 
+    def retire(self) -> None:
+        """Stop after the current item (if any), without interrupting it."""
+        self._retiring = True
+
     async def stop(self) -> None:
         """Finish the current item (downloads are interrupted, uploads are not) and stop."""
         if self._task and not self._task.done():
@@ -86,7 +91,7 @@ class Worker:
     async def _run(self) -> None:
         self._logger.info(f"Worker {self._worker_id} started.")
         try:
-            while not self._shutdown.is_set():
+            while not self._shutdown.is_set() and not self._retiring:
                 try:
                     item = await asyncio.wait_for(self._queue.get(), timeout=1)
                 except asyncio.TimeoutError:
@@ -110,7 +115,7 @@ class Worker:
             self._logger.exception(f"Failed to create pending archive entry: {e}")
             return
 
-        working_dir = tempfile.mkdtemp(dir=self._config.global_.download_dir)
+        working_dir = tempfile.mkdtemp(dir=self._config.current.global_.download_dir)
         try:
             await self._archive(item, identifier, working_dir)
         except Exception as e:
@@ -147,7 +152,7 @@ class Worker:
                 f"Can't extract filename from url {item['download']['url']}"
             )
         suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
-        new_identifier = f"{self._config.ia.bucket_prefix}{filename}_{suffix}"
+        new_identifier = f"{self._config.current.ia.bucket_prefix}{filename}_{suffix}"
 
         identifier = await asyncio.to_thread(
             db.reserve_archive_entry, item["meta"]["downloadId"], new_identifier
@@ -158,7 +163,7 @@ class Worker:
     async def _download(self, item: QueueItem, working_dir: str) -> list[str]:
         """Download the file, and its checksum file if there is one; the main file comes first."""
         download = item["download"]
-        proxy = self._config.global_.https_proxy
+        proxy = self._config.current.global_.https_proxy
         cookies = download.get("cookies")
 
         if not await is_link_alive(download["url"], proxy=proxy, cookies=cookies):
@@ -168,7 +173,7 @@ class Worker:
             AsyncChunkDownloader(
                 download["url"],
                 working_dir,
-                num_chunks=self._config.downloader.num_chunks,
+                num_chunks=self._config.current.downloader.num_chunks,
                 proxy=proxy,
                 cookies=cookies,
             ).download(),
@@ -251,7 +256,7 @@ class Worker:
         main_path = paths[0]
         main_filename = os.path.basename(main_path)
 
-        description = self._config.ia.common_description
+        description = self._config.current.ia.common_description
         if main_filename.endswith(".zip"):
             files_in_zip = await asyncio.to_thread(zip_list_files, main_path)
             description += (
@@ -281,7 +286,7 @@ class Worker:
                 meta_mediatype="software",
                 meta_title=item["meta"]["description"],
                 meta_description=description,
-                meta_collection=self._config.ia.collection,
+                meta_collection=self._config.current.ia.collection,
                 custom_metadata=metadata,
                 multipart=os.path.getsize(main_path) > MULTIPART_UPLOAD_THRESHOLD,
             )
@@ -297,3 +302,47 @@ def _filename_from_url(url: str) -> str | None:
     """The last path segment of the URL, without any query string."""
     match = re.search(r"/([^/?#]+?)(?:\?.*)?$", url)
     return match.group(1) if match else None
+
+
+class WorkerPool:
+    """
+    The running workers. resize() starts more, or retires some: they finish
+    the driver they're on, then stop. `workers` is always the same list
+    object (the status bar holds on to it) and leaves retiring workers out.
+    """
+
+    def __init__(
+        self, queue: asyncio.Queue, config: LiveConfig, ia_client: IAClient
+    ) -> None:
+        self._queue = queue
+        self._config = config
+        self._ia = ia_client
+        self.workers: list[Worker] = []
+        self._retiring: list[Worker] = []
+        self._next_id = 0
+        self._logger = get_logger("workers")
+
+    async def resize(self, size: int) -> None:
+        if size == len(self.workers):
+            return
+        old_size = len(self.workers)
+        while len(self.workers) < size:
+            worker = Worker(self._next_id, self._queue, self._config, self._ia)
+            self.workers.append(await worker.start())
+            self._next_id += 1
+
+        idle_first = sorted(self.workers, key=lambda worker: not worker.is_idle())
+        for worker in idle_first[: len(self.workers) - size]:
+            self.workers.remove(worker)
+            worker.retire()
+            self._retiring.append(worker)
+        if old_size:
+            self._logger.info(f"Workers {old_size} -> {size}.")
+
+    def any_idle(self) -> bool:
+        return any(worker.is_idle() for worker in self.workers)
+
+    async def stop(self) -> None:
+        await asyncio.gather(
+            *(worker.stop() for worker in self.workers + self._retiring)
+        )
