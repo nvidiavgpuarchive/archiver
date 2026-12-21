@@ -40,6 +40,17 @@ MEDIATYPES = ["texts", "etree", "audio", "movies", "software", "image", "data", 
 
 # Files smaller than this are uploaded in one request even when multipart is on.
 MULTIPART_MIN_FILE_SIZE = 8 * 1024**2
+# Size of each part of a multipart upload: small enough that a failed part
+# costs little to resend, while a 20 GB file still needs only ~300 parts.
+MULTIPART_PART_SIZE = 64 * 1024**2
+
+# Uploads get a time limit that grows with their size (aiohttp's default
+# limit is 5 minutes per request, which a slow large upload exceeds and then
+# restarts from zero): a fixed margin plus the time to send at this speed.
+UPLOAD_MIN_SPEED = 100 * 1024  # bytes per second; slower counts as stalled
+UPLOAD_TIME_MARGIN = 120  # seconds
+# Completing a multipart upload makes IA assemble the file, which can be slow.
+MULTIPART_COMPLETE_TIMEOUT = 30 * 60  # seconds
 
 # Metadata keys that create_bucket() takes as parameters.
 _REQUIRED_METADATA_KEYS = [
@@ -124,6 +135,13 @@ def build_item_headers(
     return {k: str(v) for k, v in headers.items() if v is not None}
 
 
+def upload_timeout(num_bytes: int) -> aiohttp.ClientTimeout:
+    """The time limit for a request that uploads `num_bytes`."""
+    return aiohttp.ClientTimeout(
+        total=UPLOAD_TIME_MARGIN + num_bytes / UPLOAD_MIN_SPEED, sock_connect=60
+    )
+
+
 def _encode_header_value(value: str) -> str:
     """IA's way of sending non-ASCII text in a header: uri(<percent-encoded UTF-8>)."""
     encoded = urllib.parse.quote(value.replace("\r", "").encode("utf-8"))
@@ -145,7 +163,7 @@ class IAClient:
         access_key: str,
         secret_key: str,
         https_proxy: str | None = None,
-        multipart_chunk_size: int = 16 * 1024**2,  # at most 256 MB
+        multipart_chunk_size: int = MULTIPART_PART_SIZE,
     ) -> None:
         self._access_key = access_key
         self._secret_key = secret_key
@@ -289,13 +307,11 @@ class IAClient:
     ) -> None:
         """Upload one file in a single request (to an existing item, or one `headers` create)."""
         url = f"{S3_ENDPOINT}/{bucket}/{os.path.basename(filepath)}"
-        headers = {
-            **(headers or self._default_headers),
-            "Content-Length": str(os.path.getsize(filepath)),
-        }
+        size = os.path.getsize(filepath)
+        headers = {**(headers or self._default_headers), "Content-Length": str(size)}
 
         async with self._connection_limit:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=upload_timeout(size)) as session:
                 async with session.put(
                     url,
                     headers=headers,
@@ -389,9 +405,11 @@ class IAClient:
         url = f"{S3_ENDPOINT}/{bucket}/{filename}?uploadId={upload_id}&partNumber={part_number}"
         headers = {**self._default_headers, "Content-Length": str(end - start)}
 
-        for _ in range(attempts):
+        for attempt in range(1, attempts + 1):
             try:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(
+                    timeout=upload_timeout(end - start)
+                ) as session:
                     async with self._connection_limit:
                         async with session.put(
                             url,
@@ -412,8 +430,11 @@ class IAClient:
                             return etag
             except Exception as e:
                 _logger.warning(
-                    f"Multipart upload {filename} part {part_number} failed: {e}"
+                    f"Multipart upload {filename} part {part_number} failed "
+                    f"(attempt {attempt}/{attempts}): {type(e).__name__}: {e}"
                 )
+                if attempt < attempts:
+                    await asyncio.sleep(min(2**attempt, 60))
         raise UploadError(
             f"Part {part_number} of '{filename}' failed {attempts} times."
         )
@@ -434,7 +455,8 @@ class IAClient:
             + "</CompleteMultipartUpload>"
         )
         headers = {**self._default_headers, "Content-Type": "application/xml"}
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=MULTIPART_COMPLETE_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with self._connection_limit:
                 async with session.post(
                     url, data=xml, headers=headers, proxy=self._proxy

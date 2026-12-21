@@ -90,6 +90,9 @@ class FakeS3Server:
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict[str, str]]] = []
+        # Request targets to misbehave on, once each: "fail" answers 500,
+        # "hang" never answers.
+        self.misbehave: dict[str, str] = {}
 
     async def handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -105,6 +108,18 @@ class FakeS3Server:
         if "content-length" in headers and not target.endswith("?uploads"):
             await reader.readexactly(int(headers["content-length"]))
         self.requests.append((method, target, headers))
+
+        for pattern, how in list(self.misbehave.items()):
+            if pattern in target:
+                del self.misbehave[pattern]
+                if how == "hang":
+                    await asyncio.sleep(3600)
+                writer.write(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+                )
+                await writer.drain()
+                writer.close()
+                return
 
         body = b""
         extra = ""
@@ -205,3 +220,40 @@ async def test_create_bucket_multipart(
     assert (method, target) == ("POST", "/nvgpu_test-item/big.bin?uploadId=upload-1")
     assert calls[6][0] == "DELETE" and "/ph_" in calls[6][1]
     assert len(calls) == 7
+
+
+def test_upload_time_limit_grows_with_size() -> None:
+    small, part = ia_client.upload_timeout(0), ia_client.upload_timeout(64 * 1024**2)
+    assert small.total == ia_client.UPLOAD_TIME_MARGIN
+    assert (
+        part.total
+        == ia_client.UPLOAD_TIME_MARGIN + 64 * 1024**2 / ia_client.UPLOAD_MIN_SPEED
+    )
+    assert part.total > 300  # longer than aiohttp's 5-minute default
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["fail", "hang"])
+async def test_failed_or_stalled_part_is_retried(
+    how: str,
+    fake_s3: FakeS3Server,
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # So that "hang" hits the time limit after about 2 seconds:
+    monkeypatch.setattr(ia_client, "UPLOAD_TIME_MARGIN", 2)
+    monkeypatch.setattr(ia_client, "UPLOAD_MIN_SPEED", 10**9)
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"x" * 9 * 1024**2)
+    fake_s3.misbehave = {"partNumber=2": how}
+    client = IAClient("key", "secret", multipart_chunk_size=3 * 1024**2)
+
+    await create_item(client, [str(path)], multipart=True)
+
+    part_requests = [
+        t.rsplit("=", 1)[1] for _, t, _ in fake_s3.requests if "partNumber=" in t
+    ]
+    assert part_requests == ["1", "2", "2", "3"]
+    assert any(
+        t.endswith("?uploadId=upload-1") for m, t, _ in fake_s3.requests if m == "POST"
+    )
