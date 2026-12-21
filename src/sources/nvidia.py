@@ -15,10 +15,12 @@ import json
 import os
 import re
 import time
+from http.cookies import CookieError, SimpleCookie
 from typing import Any
 
 import aiofiles
 import aiohttp
+import aiohttp.abc
 from playwright.async_api import BrowserContext, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
@@ -42,8 +44,10 @@ STEP_TIMEOUT = 30  # seconds for each page of the login form
 MAX_EMAIL_VERIFICATIONS = 3
 
 VERIFICATION_SENDER = "account@nvidia.com"
+# The whole link, up to whitespace or the end of an HTML attribute: the token is
+# URL-encoded (it contains "%"), so a narrower character class would cut it short.
 VERIFICATION_LINK_RE = (
-    r"https://accounts\.nvgs\.nvidia\.com/api/1/message/VerifyEmail\?q=[\w\.\-]+"
+    r"https://accounts\.nvgs\.nvidia\.com/api/1/message/VerifyEmail\?q=[^\s\"'<>]+"
 )
 
 
@@ -90,7 +94,7 @@ class NvidiaWebPortal:
     async def get_download_url(self, download_id: str) -> DownloadInfo:
         data = await self._post_api("download/url", {"downloadId": [download_id]})
         download_info = data["downloadUrls"][0]
-        download_info["cookies"] = self._session_cookies()
+        download_info["cookies"] = self._cookies_for(download_info["url"])
         return download_info
 
     async def _post_api(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -164,15 +168,12 @@ class NvidiaWebPortal:
             try:
                 await self._submit_credentials(page)
                 await self._wait_until_logged_in(context, page)
-                await self._save_cookies(context)
             except Exception:
                 await self._save_failure_screenshot(page)
                 raise
             finally:
                 await browser.close()
 
-        await self._load_session_from_cookies()
-        await self._update_userinfo()
         _logger.info(
             f"Logged in to Nvidia in {time.monotonic() - started:.0f} seconds."
         )
@@ -203,8 +204,9 @@ class NvidiaWebPortal:
         """
         After the password NVIDIA bounces through several redirects, sometimes
         via an email verification step, and lands on the licensing portal. The
-        login counts as done once the licensing API accepts the browser's
-        cookies, which doesn't depend on how the portal looks.
+        login counts as done once the cookies saved from the browser work for
+        our own API session (which also loads the user and virtual groups);
+        that doesn't depend on how the portal looks.
         """
         deadline = time.monotonic() + LOGIN_TIMEOUT
         verification_attempts = 0
@@ -229,23 +231,40 @@ class NvidiaWebPortal:
                 raise PortalError(
                     f"NVIDIA asks for a second factor this code can't handle: {page.url}"
                 )
-            elif "ui.licensing.nvidia.com" in page.url:
-                response = await context.request.get(
-                    f"{API}/users/me", fail_on_status_code=False
-                )
-                if response.ok:
-                    return
+            elif "ui.licensing.nvidia.com" in page.url and await self._session_works(
+                context, page
+            ):
+                return
         raise PortalError(
             f"Login didn't finish within {LOGIN_TIMEOUT} seconds; last page: {page.url}"
         )
+
+    async def _session_works(self, context: BrowserContext, page: Page) -> bool:
+        """
+        Whether the browser's session, saved to the cookies file and loaded into
+        our API session, works. The portal first lands and then bounces through
+        a second sign-in round that replaces the session, so let the page settle
+        first; if the saved cookies still don't work, the caller keeps waiting.
+        """
+        try:
+            await page.wait_for_load_state("networkidle", timeout=15_000)
+        except PlaywrightTimeoutError:
+            pass  # a busy page; check anyway
+        if "ui.licensing.nvidia.com" not in page.url:
+            return False  # it moved on (the second round); keep waiting
+        await self._save_cookies(context)
+        await self._load_session_from_cookies()
+        return await self.is_logged_in()
 
     async def _clear_email_verification(
         self, context: BrowserContext, page: Page, deadline: float
     ) -> None:
         """
-        Open the link NVIDIA emails to confirm the login, and keep it open until
-        the login page moves on (or 20 seconds pass). If no email arrives in
-        time, log it and return so the caller can try again.
+        Open the link NVIDIA emails to confirm the login, then bring the login
+        tab back to the front and give it up to 30 seconds to move on. (The
+        login page only notices the verification while it's the visible tab.)
+        If no email arrives in time, log it and return so the caller can try
+        again.
         """
         _logger.info("Email verification required.")
         time_left = int(deadline - time.monotonic())
@@ -258,13 +277,16 @@ class NvidiaWebPortal:
         verification_page = await context.new_page()
         try:
             await verification_page.goto(link, wait_until="load")
-            for _ in range(20):
-                if "/nfactor/email" not in page.url:
-                    break
-                await asyncio.sleep(1)
+            await asyncio.sleep(5)  # let the verification register
         finally:
             await verification_page.close()
+        await page.bring_to_front()
         _logger.info("Email verification link opened.")
+
+        for _ in range(30):
+            if "/nfactor/email" not in page.url:
+                return
+            await asyncio.sleep(1)
 
     async def _wait_for_verification_link(self, timeout: int = 60) -> str:
         """
@@ -336,17 +358,33 @@ class NvidiaWebPortal:
         await self.close()
         self._session = aiohttp.ClientSession()
         for cookie in browser_cookies:
-            if "domain" in cookie:
-                self._session.cookie_jar.update_cookies(
-                    {cookie["name"]: cookie["value"]},
-                    response_url=URL(f"http://{cookie['domain']}"),
-                )
-            else:
-                self._session.cookie_jar.update_cookies(
-                    {cookie["name"]: cookie["value"]}
-                )
+            _add_browser_cookie(self._session.cookie_jar, cookie)
 
-    def _session_cookies(self) -> dict[str, str]:
+    def _cookies_for(self, url: str) -> dict[str, str]:
+        """The session cookies a browser would send to `url`."""
         if not self._session:
             return {}
-        return {cookie.key: cookie.value for cookie in self._session.cookie_jar}
+        cookies = self._session.cookie_jar.filter_cookies(URL(url))
+        return {name: morsel.value for name, morsel in cookies.items()}
+
+
+def _add_browser_cookie(
+    jar: aiohttp.abc.AbstractCookieJar, cookie: dict[str, Any]
+) -> None:
+    """
+    Add one Playwright cookie to an aiohttp cookie jar, keeping its domain and
+    path, so that each site gets only its own cookies. (NVIDIA's sites set
+    cookies with the same name on different domains; dropping the domain
+    sends the wrong ones and the API answers 401.)
+    """
+    morsel = SimpleCookie()
+    try:
+        morsel[cookie["name"]] = cookie["value"]
+    except CookieError:  # a name http.cookies can't represent; only analytics use those
+        _logger.debug(f"Skipping cookie {cookie['name']!r}")
+        return
+    morsel[cookie["name"]]["path"] = cookie.get("path", "/")
+    host = cookie.get("domain", "").lstrip(".")
+    if cookie.get("domain", "").startswith("."):  # a domain cookie, not host-only
+        morsel[cookie["name"]]["domain"] = cookie["domain"]
+    jar.update_cookies(morsel, response_url=URL(f"https://{host}/"))
