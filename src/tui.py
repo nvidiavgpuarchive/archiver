@@ -2,7 +2,7 @@
 The live status display pinned to the bottom of the terminal during a sync:
 
     Running ━━━━━━━━━━━━━━━━━━━━  1909/1910  ? 0  ✔ 1909  ✗ 1
-    ⬇ 12.3 megabytes/s ⬆ 4.5 megabytes/s | Threads 9 Coroutines 42 Mem 210.3 MB
+    ⬇ 12.3 megabytes/s ⬆ 4.5 megabytes/s | Workers 6/8 Threads 9 Coroutines 42 Mem 210.3 MB
 
 A background thread refreshes the numbers once a second, reading the
 database directly; the speeds are computed from the downloader's and
@@ -29,6 +29,7 @@ from downloader import AsyncChunkDownloader
 from ia_client import IAClient
 from logger import get_logger
 from utils.formatting import format_size
+from worker import Worker
 
 
 class TerminalUI:
@@ -36,6 +37,7 @@ class TerminalUI:
         self._logger = get_logger("ui worker")
         self._status_column = _TextColumn("Running", "green")
         self._stats = _Stats()
+        self._workers: list[Worker] = []
 
         self._progress_bar = Progress(
             self._status_column,
@@ -53,6 +55,7 @@ class TerminalUI:
             ),
             _SpeedColumn(lambda: IAClient.total_bytes_uploaded, "⬆", "blue"),
             TextColumn("[bold]|[/bold]"),
+            _ValueColumn(self._active_workers, "Workers", "bright_white"),
             _ValueColumn(threading.active_count, "Threads", "yellow"),
             _ValueColumn(lambda: self._stats.coroutines, "Coroutines", "cyan"),
             _ValueColumn(
@@ -87,6 +90,14 @@ class TerminalUI:
         self._status_bar.stop()
         self._live_display.stop()
         self._logger.info("UI Worker stopped.")
+
+    def show_workers(self, workers: list[Worker]) -> None:
+        """Count these workers in the status bar's "Workers active/total"."""
+        self._workers = workers
+
+    def _active_workers(self) -> str:
+        active = sum(1 for worker in self._workers if worker.is_active())
+        return f"{active}/{len(self._workers)}"
 
     def set_status(self, text: str, color: str) -> None:
         """Change the word at the left of the progress bar ("Running", "Stopping", ...)."""

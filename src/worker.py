@@ -69,6 +69,10 @@ class Worker:
     def is_idle(self) -> bool:
         return self._state == WorkerState.IDLE
 
+    def is_active(self) -> bool:
+        """Working on a driver (downloading, checking or uploading it)."""
+        return self._state == WorkerState.RUNNING
+
     async def start(self) -> "Worker":
         self._task = asyncio.create_task(self._run())
         return self

@@ -103,6 +103,7 @@ async def run_sync(
         await Worker(i, queue, config, uploader).start()
         for i in range(config.global_.num_workers)
     ]
+    ui.show_workers(workers)
     verifier = await Verifier(verifier_client, delay=verify_every).start()
 
     try:
