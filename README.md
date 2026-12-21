@@ -34,7 +34,7 @@ interactions with storage providers, and portal-like operations for organizing m
   On NixOS, Playwright's Chromium only starts inside the Nix dev shell (below);
   outside it, set `nvidia_portal.browser_executable` to an installed Chrome or
   Chromium instead. If a login fails, a screenshot of the page it stopped on is
-  saved to `config/last-login-failure.png`.
+  saved to `data/last-login-failure.png`.
 
 ### Nix / direnv
 
@@ -65,8 +65,13 @@ uv sync
 
 3. **Configuration**
    Copy `config.example/` to `config/` and fill in `config/config.yaml`.
-   The database (`config/db.sqlite`), saved login cookies and the log
-   (`config/lastlog.txt`) are also kept in `config/`, which git ignores.
+   `config/` holds what people write; git ignores it except for
+   `config/nvidia_blacklist.yaml`, the NVIDIA drivers never to download (by
+   downloadId, e.g. ones whose download link NVIDIA broke). What the program
+   writes (the database `data/db.sqlite`, the log `data/lastlog.txt`, saved
+   login cookies, crash logs) goes in `data/`, which git ignores.
+   While a sync runs, saving `config/config.yaml` or the blacklist applies
+   the change without a restart (see the comments in `config.example/config.yaml`).
 
 4. **Running**
     ```bash

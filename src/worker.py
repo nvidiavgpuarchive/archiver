@@ -167,7 +167,10 @@ class Worker:
         cookies = download.get("cookies")
 
         if not await is_link_alive(download["url"], proxy=proxy, cookies=cookies):
-            raise DownloadError(f"Download link {download['url']} expired, skipping.")
+            raise DownloadError(
+                f"Download link for downloadId '{item['meta']['downloadId']}' doesn't "
+                f"work (expired, or the file is gone): {download['url']}"
+            )
 
         main_path = await run_until_shutdown(
             AsyncChunkDownloader(

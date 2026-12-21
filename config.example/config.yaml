@@ -1,5 +1,6 @@
 # While a sync runs, saving this file applies num_workers, num_chunks and the
 # ia settings below except the keys and use_proxy; the rest need a restart.
+# NVIDIA drivers to skip go in config/nvidia_blacklist.yaml (tracked in git).
 global:
   download_dir: "/tmp/testdir"
   https_proxy: ""

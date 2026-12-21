@@ -1,0 +1,10 @@
+# NVIDIA drivers the sync never downloads, identified by the portal's
+# downloadId (a UUID: the log shows it when a download link fails, and the
+# database has it for every driver). Each entry needs a downloadId; name and
+# reason are for people. Saving this file applies it to a running sync.
+
+- downloadId: 3e81acda-fa1e-42fd-b170-8f29aa96c506
+  name: Complete vGPU 18.6 package for Microsoft Azure Local including supported guest drivers
+  reason: >-
+    NVIDIA's download link answers 404 (its path repeats vGPU18.6/), on every
+    attempt since 2026-05-23. Remove this entry if NVIDIA fixes it.

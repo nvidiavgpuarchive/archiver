@@ -4,7 +4,7 @@ Logging for the whole program.
 Modules call get_logger("name") at import time; nothing is printed or written
 until main() calls setup_logging(), which sends INFO and above (DEBUG when the
 DEBUG environment variable is set) to the terminal through Rich, and a plain
-copy to config/lastlog.txt.
+copy to data/lastlog.txt.
 """
 
 import logging
@@ -12,6 +12,7 @@ import os
 
 from rich.logging import RichHandler
 
+import paths
 from utils.files import proj_path
 
 _ROOT_NAME = "archiver"
@@ -42,7 +43,8 @@ def setup_logging() -> None:
     console.setFormatter(_CenteredNameFormatter("[%(centered_name)s]  %(message)s"))
     root.addHandler(console)
 
-    log_file = logging.FileHandler(proj_path("config/lastlog.txt"))
+    paths.make_data_dir()
+    log_file = logging.FileHandler(proj_path(paths.LOG))
     log_file.setLevel(logging.INFO)
     log_file.addFilter(_add_short_name)
     log_file.setFormatter(

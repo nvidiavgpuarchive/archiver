@@ -13,17 +13,20 @@ use_system_ca_bundle()
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from rich_argparse import RichHelpFormatter
 
 import app_config
 import db
+import paths
 from app import make_source, run_sync
 from docgen import DocGen
 from domain import SOURCE_AWS_S3, SOURCE_NVIDIA
 from errors import ArchiverError
 from logger import get_logger, setup_logging
+from utils.files import proj_path
 
 _logger = get_logger(__name__)
 
@@ -67,6 +70,16 @@ def parse_arguments() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parse_arguments().parse_args()
+    if os.path.exists(proj_path(paths.OLD_DB)) and not os.path.exists(
+        proj_path(paths.DB)
+    ):
+        # Starting with no database would archive everything again.
+        print(
+            f"The database is at {paths.OLD_DB}, but generated files now live in "
+            f"{paths.DATA_DIR}/. Move db.sqlite, cookies.json and lastlog.txt "
+            f"there, then run again."
+        )
+        return 1
     setup_logging()
     db.init_db()
 

@@ -13,12 +13,13 @@ applies the settings that can change while running (see app_config):
 import asyncio
 import os
 import signal
-import tempfile
 import traceback
+from collections.abc import Callable
 from datetime import datetime
 from types import FrameType
 
 import db
+import paths
 from app_config import AppConfig, LiveConfig
 from db import VerificationState
 from domain import SOURCE_AWS_S3, SOURCE_NVIDIA, QueueItem
@@ -29,7 +30,7 @@ from sources.aws_s3 import AwsS3
 from sources.base import Source
 from sources.nvidia import NvidiaWebPortal
 from tui import TerminalUI
-from utils.files import remove_dir
+from utils.files import proj_path, remove_dir
 from utils.timing import Every
 from verifier import Verifier
 from worker import WorkerPool
@@ -91,7 +92,12 @@ async def run_sync(
     if verifier_client is None:
         verifier_client = IAClient("", "", https_proxy=config.global_.https_proxy)
 
-    ui = TerminalUI()
+    def blacklisted() -> frozenset[str]:
+        if source.name != SOURCE_NVIDIA:
+            return frozenset()
+        return live_config.current.nvidia_blacklist.download_ids
+
+    ui = TerminalUI(skipped=blacklisted)
     shutdown = asyncio.Event()
     previous_sigint_handler = signal.signal(
         signal.SIGINT, ShutdownSignalHandler(shutdown, ui)
@@ -120,7 +126,7 @@ async def run_sync(
 
     try:
         await _log_in_and_sync(source)
-        await _feed_workers(source, queue, workers, shutdown)
+        await _feed_workers(source, queue, workers, shutdown, blacklisted)
     except Exception as e:
         _logger.critical(f"Unexpected exception '{e}', quitting.")
         traceback.print_exc()
@@ -152,8 +158,12 @@ async def _feed_workers(
     queue: asyncio.Queue[QueueItem],
     workers: WorkerPool,
     shutdown: asyncio.Event,
+    blacklisted: Callable[[], frozenset[str]],
 ) -> None:
-    """Whenever a worker is free, queue the next driver; return once all are verified."""
+    """
+    Whenever a worker is free, queue the next driver; return once all are
+    verified, leaving out blacklisted ones.
+    """
     status_log = Every(30)
     login_check = Every(LOGIN_CHECK_INTERVAL)
     login_check.due()  # _log_in_and_sync() has just run
@@ -169,8 +179,9 @@ async def _feed_workers(
                 _logger.debug("No idle workers, standby.")
             continue
 
-        states = await asyncio.to_thread(db.get_states_count)
-        total = await asyncio.to_thread(db.get_meta_count)
+        skip = blacklisted()
+        states = await asyncio.to_thread(db.get_states_count, skip)
+        total = await asyncio.to_thread(db.get_meta_count, skip)
         if states[VerificationState.COMPLETE] >= total:
             _logger.info("All tasks verified, quitting.")
             return
@@ -185,7 +196,7 @@ async def _feed_workers(
             continue
 
         try:
-            meta = await asyncio.to_thread(db.next_task, source.name)
+            meta = await asyncio.to_thread(db.next_task, source.name, skip)
             if not meta:
                 if status_log.due():
                     _logger.debug(f"No {source.name} tasks to queue, standby.")
@@ -211,7 +222,7 @@ async def _feed_workers(
 class ShutdownSignalHandler:
     """
     Ctrl+C once: finish the current work and stop. Twice: quit now, writing
-    the stack to a crash log in the temp folder. Three times: quit without
+    the stack to a crash log in data/. Three times: quit without
     the log.
     """
 
@@ -241,9 +252,7 @@ class ShutdownSignalHandler:
     def _write_crash_log(self, frame: FrameType | None) -> None:
         try:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            crash_file = os.path.join(
-                tempfile.gettempdir(), f"vgpucrash_{timestamp}.log"
-            )
+            crash_file = proj_path(f"{paths.DATA_DIR}/crash_{timestamp}.log")
             with open(crash_file, "w") as f:
                 f.write(f"Emergency shutdown triggered at {datetime.now()}\n")
                 f.write("\nTraceback at point of interrupt:\n\n\n")

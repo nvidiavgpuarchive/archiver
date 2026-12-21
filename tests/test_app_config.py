@@ -1,4 +1,4 @@
-"""Reloading config/config.yaml while the program runs."""
+"""Reading config/config.yaml and the NVIDIA blacklist, and reloading them while running."""
 
 import asyncio
 import shutil
@@ -57,7 +57,9 @@ async def test_reload_keeps_settings_when_the_file_is_broken(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace_file", [False, True], ids=["in place", "renamed over"])
+@pytest.mark.parametrize(
+    "replace_file", [False, True], ids=["in place", "renamed over"]
+)
 async def test_watch_reloads_when_the_file_is_saved(
     config_file: Path, replace_file: bool
 ) -> None:
@@ -82,6 +84,52 @@ async def test_watch_reloads_when_the_file_is_saved(
 
     await asyncio.wait_for(changed.wait(), timeout=10)
     assert live.current.global_.num_workers == 3
+
+    stop.set()
+    await asyncio.wait_for(watch, timeout=5)
+
+
+BLACKLIST = """
+- downloadId: aaaa
+  name: Broken driver
+  reason: 404
+- downloadId: bbbb
+"""
+
+
+def test_blacklist_is_read_from_beside_the_config(config_file: Path) -> None:
+    assert LiveConfig.from_file(config_file).current.nvidia_blacklist.download_ids == (
+        frozenset()
+    )  # no blacklist file: nothing skipped
+    (config_file.parent / "nvidia_blacklist.yaml").write_text(BLACKLIST)
+    config = LiveConfig.from_file(config_file).current
+    assert config.nvidia_blacklist.download_ids == {"aaaa", "bbbb"}
+
+
+def test_blacklist_entries_need_a_download_id(config_file: Path) -> None:
+    from app_config import load_config
+
+    (config_file.parent / "nvidia_blacklist.yaml").write_text("- name: no id\n")
+    with pytest.raises(ValueError, match="downloadId"):
+        load_config(config_file)
+
+
+@pytest.mark.asyncio
+async def test_saving_the_blacklist_applies_it(config_file: Path) -> None:
+    live = LiveConfig.from_file(config_file)
+    changed = asyncio.Event()
+
+    async def listener(new: AppConfig) -> None:
+        changed.set()
+
+    live.on_change(listener)
+    stop = asyncio.Event()
+    watch = asyncio.create_task(live.watch(stop, debounce_ms=100))
+    await asyncio.sleep(0.5)
+
+    (config_file.parent / "nvidia_blacklist.yaml").write_text(BLACKLIST)
+    await asyncio.wait_for(changed.wait(), timeout=10)
+    assert live.current.nvidia_blacklist.download_ids == {"aaaa", "bbbb"}
 
     stop.set()
     await asyncio.wait_for(watch, timeout=5)

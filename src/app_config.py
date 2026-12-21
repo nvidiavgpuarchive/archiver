@@ -1,10 +1,11 @@
 """
-Reads config/config.yaml (see config.example/config.yaml) into typed,
-read-only settings, and keeps them up to date while the program runs:
+Reads config/config.yaml (see config.example/config.yaml) and the
+config/nvidia_blacklist.yaml next to it into typed, read-only settings, and
+keeps them up to date while the program runs:
 
     config = LiveConfig.from_file()
     config.on_change(apply)          # async apply(new_settings)
-    await config.watch(stop_event)   # reloads whenever the file is saved
+    await config.watch(stop_event)   # reloads whenever either file is saved
     config.current.ia.collection     # always the latest settings
 
 Only the settings in LIVE_SETTINGS change while running; a change to any
@@ -13,6 +14,7 @@ directory, the proxy and the like are only read at start).
 """
 
 import asyncio
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, fields, replace
 from os import PathLike
@@ -22,12 +24,13 @@ from typing import Any
 import yaml
 from watchfiles import awatch
 
+import paths
 from logger import get_logger
 from utils.files import proj_path
 
 _logger = get_logger("config")
 
-DEFAULT_PATH = "config/config.yaml"
+BLACKLIST_FILENAME = os.path.basename(paths.NVIDIA_BLACKLIST)
 
 # Settings applied as soon as the config file is saved, as "section.key".
 LIVE_SETTINGS = {
@@ -39,6 +42,7 @@ LIVE_SETTINGS = {
     "ia.max_connections",
     "ia.connections_per_file",
     "ia.ignore_slowdowns",
+    "nvidia_blacklist.download_ids",
 }
 
 
@@ -97,6 +101,12 @@ class AwsS3Config:
 
 
 @dataclass(frozen=True)
+class BlacklistConfig:
+    # NVIDIA drivers never to download, by the portal's downloadId.
+    download_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class AppConfig:
     global_: GlobalConfig
     nvidia_portal: NvidiaPortalConfig
@@ -104,6 +114,7 @@ class AppConfig:
     imap: ImapConfig
     ia: IAConfig
     aws_s3: AwsS3Config
+    nvidia_blacklist: BlacklistConfig = BlacklistConfig()
 
 
 def _section(config: dict[str, Any], name: str) -> dict[str, Any]:
@@ -122,8 +133,29 @@ def _positive_int(section: dict[str, Any], key: str, default: int | None = None)
     return value
 
 
+def load_blacklist(path: str | PathLike[str]) -> BlacklistConfig:
+    """
+    The blacklist file is a YAML list of entries with a downloadId (and
+    whatever else helps people remember why, e.g. name and reason). A missing
+    file blacklists nothing.
+    """
+    if not os.path.exists(path):
+        return BlacklistConfig()
+    with open(path, "r") as f:
+        entries = yaml.safe_load(f) or []
+    if not isinstance(entries, list):
+        raise TypeError(f"{path} must be a list of entries.")
+    download_ids = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("downloadId"), str):
+            raise ValueError(f"Every entry in {path} needs a downloadId: {entry!r}")
+        download_ids.append(entry["downloadId"])
+    return BlacklistConfig(frozenset(download_ids))
+
+
 def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
-    config_path = path if path is not None else proj_path(DEFAULT_PATH)
+    """Read config.yaml at `path` (default config/config.yaml) and the blacklist beside it."""
+    config_path = path if path is not None else proj_path(paths.CONFIG)
     with open(config_path, "r") as f:
         raw = yaml.safe_load(f)
 
@@ -172,6 +204,9 @@ def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
             linux_json_path=aws_s3_config["linux_json_path"],
             windows_json_path=aws_s3_config["windows_json_path"],
         ),
+        nvidia_blacklist=load_blacklist(
+            os.path.join(os.path.dirname(config_path), BLACKLIST_FILENAME)
+        ),
     )
 
 
@@ -191,7 +226,7 @@ class LiveConfig:
 
     @classmethod
     def from_file(cls, path: str | PathLike[str] | None = None) -> "LiveConfig":
-        path = path if path is not None else proj_path(DEFAULT_PATH)
+        path = path if path is not None else proj_path(paths.CONFIG)
         return cls(load_config(path), path)
 
     def on_change(self, listener: ConfigListener) -> None:
@@ -199,7 +234,8 @@ class LiveConfig:
 
     async def watch(self, stop: asyncio.Event, debounce_ms: int = 1600) -> None:
         """
-        Reload the file each time it's saved, until `stop` is set.
+        Reload the settings each time config.yaml or the blacklist is saved,
+        until `stop` is set.
 
         The directory is watched rather than the file, because many editors
         save by writing a new file and renaming it over the old one.
@@ -207,10 +243,11 @@ class LiveConfig:
         if self.path is None:
             return
         path = self.path
+        names = {path.name, BLACKLIST_FILENAME}
         try:
             async for _ in awatch(
                 path.parent,
-                watch_filter=lambda _change, changed: Path(changed).name == path.name,
+                watch_filter=lambda _change, changed: Path(changed).name in names,
                 stop_event=stop,
                 debounce=debounce_ms,
                 recursive=False,
@@ -225,7 +262,7 @@ class LiveConfig:
         try:
             new = await asyncio.to_thread(load_config, self.path)
         except Exception as e:  # e.g. saved half-way: keep the settings we have
-            _logger.warning(f"Config not reloaded, {self.path} has a problem: {e!r}")
+            _logger.warning(f"Config not reloaded, it has a problem: {e!r}")
             return
 
         old = self.current
@@ -242,6 +279,14 @@ class LiveConfig:
 
         self.current = _with_live_settings(old, new)
         for key in live_changes:
+            if key == "nvidia_blacklist.download_ids":
+                added = new_values[key] - old_values[key]
+                removed = old_values[key] - new_values[key]
+                _logger.info(
+                    f"Blacklist changed: {len(new_values[key])} drivers skipped "
+                    f"(added {sorted(added)}, removed {sorted(removed)})"
+                )
+                continue
             _logger.info(
                 f"Config '{key}' changed: {_shorten(old_values[key])} -> "
                 f"{_shorten(new_values[key])}"

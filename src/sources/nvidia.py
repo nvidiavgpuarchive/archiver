@@ -4,10 +4,10 @@ are downloaded from.
 
 Logging in drives a headless browser with Playwright through NVIDIA's login
 form, clearing the email verification NVIDIA sometimes asks for by reading
-the link from Gmail. The browser's cookies are saved to config/cookies.json
+the link from Gmail. The browser's cookies are saved to data/cookies.json
 and reused by an aiohttp session for the portal's API, so later runs skip the
 browser while the cookies stay valid. If a login fails, a screenshot of the
-page it stopped on is saved to config/last-login-failure.png.
+page it stopped on is saved to data/last-login-failure.png.
 """
 
 import asyncio
@@ -26,6 +26,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 from yarl import URL
 
+import paths
 from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
 from errors import PortalError
 from gmail_client import GmailClient
@@ -36,8 +37,8 @@ _logger = get_logger(__name__)
 
 API = "https://api.licensing.nvidia.com/v1"
 LOGIN_URL = "https://nvid.nvidia.com/login"
-COOKIES_PATH = "config/cookies.json"
-FAILURE_SCREENSHOT_PATH = "config/last-login-failure.png"
+COOKIES_PATH = paths.COOKIES
+FAILURE_SCREENSHOT_PATH = paths.LOGIN_FAILURE_SCREENSHOT
 
 LOGIN_TIMEOUT = 180  # seconds, including an email verification
 STEP_TIMEOUT = 30  # seconds for each page of the login form

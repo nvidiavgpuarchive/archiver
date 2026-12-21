@@ -15,6 +15,7 @@ asyncio.to_thread.
 
 import json
 import os
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
@@ -23,6 +24,7 @@ from typing import Any
 
 from pony import orm
 
+import paths
 from domain import S3_GAMING_TYPE, SOURCE_AWS_S3, SOURCE_NVIDIA, MetaInfo
 from errors import ArchiverError
 from logger import get_logger
@@ -30,8 +32,6 @@ from utils.files import proj_path
 from utils.formatting import drop_empty_values
 
 _logger = get_logger(__name__)
-
-DEFAULT_DB_PATH = "config/db.sqlite"
 
 
 class VerificationState(str, Enum):
@@ -153,10 +153,10 @@ def _field_names(entity: type, exclude: list[str]) -> list[str]:
 
 
 def init_db(path: str | None = None) -> None:
-    """Open (creating if needed) the SQLite database at `path`, default config/db.sqlite."""
-    db.bind(
-        provider="sqlite", filename=path or proj_path(DEFAULT_DB_PATH), create_db=True
-    )
+    """Open (creating if needed) the SQLite database at `path`, default data/db.sqlite."""
+    if path is None:
+        paths.make_data_dir()
+    db.bind(provider="sqlite", filename=path or proj_path(paths.DB), create_db=True)
     db.generate_mapping(create_tables=True)
 
 
@@ -210,21 +210,32 @@ def mark_all_pending_incomplete() -> None:
         _logger.info(f"Marked {len(pending)} entries as incomplete.")
 
 
-@orm.db_session
-def get_states_count() -> dict[VerificationState, int]:
-    return {
-        state: orm.count(a for a in ArchiveEntry if a.verificationState == state)
-        for state in VerificationState
-    }
+# `skip` arguments below are downloadIds left out (the blacklist).
 
 
 @orm.db_session
-def get_meta_count() -> int:
-    return DriverMeta.select().count()
+def get_states_count(skip: Collection[str] = ()) -> dict[VerificationState, int]:
+    skip = tuple(skip)
+    counts = orm.select(
+        (a.verificationState, orm.count(a))
+        for a in ArchiveEntry
+        if not skip or a.meta.downloadId not in skip
+    )
+    found = {VerificationState(state): count for state, count in counts}
+    return {state: found.get(state, 0) for state in VerificationState}
 
 
 @orm.db_session
-def next_task(source: str) -> MetaInfo | None:
+def get_meta_count(skip: Collection[str] = ()) -> int:
+    skip = tuple(skip)
+    metas = DriverMeta.select()
+    if skip:
+        metas = metas.filter(lambda m: m.downloadId not in skip)
+    return metas.count()
+
+
+@orm.db_session
+def next_task(source: str, skip: Collection[str] = ()) -> MetaInfo | None:
     """
     The next driver from `source` to download, in this order of priority:
     drivers never attempted, then failed ones never retried, then the failed
@@ -238,7 +249,7 @@ def next_task(source: str) -> MetaInfo | None:
     failed_oldest_first = (a.meta for a in failed.order_by(lambda a: a.lastAttemptAt))
 
     for meta in chain(never_attempted, failed_never_retried, failed_oldest_first):
-        if source_of(meta) == source:
+        if source_of(meta) == source and meta.downloadId not in skip:
             return meta.to_json()
     return None
 

@@ -95,7 +95,7 @@ class FakeGmail:
 def no_real_cookies(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory
 ) -> None:
-    """Never touch config/cookies.json, and treat the portal page as a working session."""
+    """Never touch data/cookies.json, and treat the portal page as a working session."""
     monkeypatch.setattr(nv, "COOKIES_PATH", str(tmp_path / "cookies.json"))
 
     async def session_works(

@@ -5,6 +5,7 @@ Archive client records uploads in memory.
 """
 
 import asyncio
+import dataclasses
 import functools
 import hashlib
 import http.server
@@ -23,6 +24,7 @@ import db
 from app_config import (
     AppConfig,
     AwsS3Config,
+    BlacklistConfig,
     DownloaderConfig,
     GlobalConfig,
     IAConfig,
@@ -110,8 +112,13 @@ def make_zip(folder: str, name: str) -> str:
     return path
 
 
-def make_config(download_dir: str, num_workers: int = 2) -> LiveConfig:
-    return LiveConfig(make_settings(download_dir, num_workers))
+def make_config(
+    download_dir: str, num_workers: int = 2, blacklist: frozenset[str] = frozenset()
+) -> LiveConfig:
+    settings = make_settings(download_dir, num_workers)
+    return LiveConfig(
+        dataclasses.replace(settings, nvidia_blacklist=BlacklistConfig(blacklist))
+    )
 
 
 def make_settings(download_dir: str, num_workers: int = 2) -> AppConfig:
@@ -169,6 +176,32 @@ async def test_sync_archives_and_verifies_everything(
 
     dump = db.dump_completed_to_json()
     assert {e["meta"]["downloadId"] for e in dump.values()} == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_sync_skips_blacklisted_drivers_and_finishes(
+    empty_db: None, file_server: tuple[str, str], tmp_path: pytest.TempPathFactory
+) -> None:
+    folder, base_url = file_server
+    make_zip(folder, "driver-a.zip")
+    source = FakeSource(
+        {"a": f"{base_url}/driver-a.zip", "gone": f"{base_url}/missing.zip"}
+    )
+    ia = FakeIAClient()
+
+    await asyncio.wait_for(
+        app.run_sync(
+            source,
+            make_config(str(tmp_path / "downloads"), blacklist=frozenset({"gone"})),
+            uploader=ia,
+            verifier_client=ia,
+            verify_every=1,
+        ),
+        timeout=60,
+    )
+
+    assert db.get_states_count()[VerificationState.COMPLETE] == 1
+    assert len(ia.items) == 1  # "gone" was never tried
 
 
 @pytest.mark.asyncio

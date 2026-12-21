@@ -82,6 +82,21 @@ def test_next_task_priority_and_source(empty_db: None) -> None:
     assert take_next(SOURCE_AWS_S3) == "gaming"
 
 
+def test_blacklisted_drivers_are_skipped_and_not_counted(empty_db: None) -> None:
+    db.sync_meta_to_db([make_meta(i) for i in ["done", "broken", "new"]], SOURCE_NVIDIA)
+    archive("done", VerificationState.COMPLETE, None)
+    archive("broken", VerificationState.INCOMPLETE, None)
+    skip = frozenset({"broken"})
+
+    assert db.next_task(SOURCE_NVIDIA, skip)["downloadId"] == "new"
+    assert db.get_meta_count(skip) == 2
+    assert db.get_states_count(skip)[VerificationState.INCOMPLETE] == 0
+    assert db.get_states_count()[VerificationState.INCOMPLETE] == 1
+
+    db.reserve_archive_entry("new", "item_new")
+    assert db.next_task(SOURCE_NVIDIA, skip) is None
+
+
 def test_upload_then_verify(empty_db: None, tmp_path: pytest.TempPathFactory) -> None:
     db.sync_meta_to_db([make_meta("a")], SOURCE_NVIDIA)
     identifier = db.reserve_archive_entry("a", "item_a")

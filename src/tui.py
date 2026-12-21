@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 import psutil
 from rich.live import Live
@@ -33,8 +33,14 @@ from worker import Worker
 
 
 class TerminalUI:
-    def __init__(self) -> None:
+    """
+    The progress bar and status bar under the log. `skipped` gives the
+    downloadIds (the blacklist) to leave out of the counts.
+    """
+
+    def __init__(self, skipped: Callable[[], Collection[str]] = lambda: ()) -> None:
         self._logger = get_logger("ui worker")
+        self._skipped = skipped
         self._status_column = _TextColumn("Running", "green")
         self._stats = _Stats()
         self._workers: list[Worker] = []
@@ -106,8 +112,9 @@ class TerminalUI:
     def _refresh_every_second(self) -> None:
         started = False
         while not self._stop.wait(1):
-            states = db.get_states_count()
-            total = db.get_meta_count()
+            skip = self._skipped()
+            states = db.get_states_count(skip)
+            total = db.get_meta_count(skip)
             self._stats = _Stats(
                 complete=states[VerificationState.COMPLETE],
                 incomplete=states[VerificationState.INCOMPLETE],

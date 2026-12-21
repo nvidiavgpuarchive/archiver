@@ -1,6 +1,10 @@
 temp/*
 bak/*
+# config/ holds settings with secrets; only the blacklist is shared.
 config/*
+!config/nvidia_blacklist.yaml
+# Everything the program writes (database, log, cookies, crash logs).
+data/
 
 # ---- Linux ----
 *~
@@ -251,7 +255,7 @@ cython_debug/
 # Local Claude Code instructions
 CLAUDE.md
 
-# Local databases and backups (the real one lives in config/, already ignored)
+# Local databases and backups (the real one lives in data/, already ignored)
 *.sqlite
 *.sqlite.bak
 
