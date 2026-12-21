@@ -138,3 +138,54 @@ async def test_zip_crc_check(
 
     assert await files.zip_crc_ok(str(good))
     assert not await files.zip_crc_ok(str(bad))
+
+
+@pytest.mark.asyncio
+async def test_adaptive_limit_backs_off_and_recovers() -> None:
+    from utils.aio import AdaptiveLimit
+
+    changes: list[tuple[int, int]] = []
+    limit = AdaptiveLimit(
+        32,
+        minimum=2,
+        cooldown=0.2,
+        grow_after=0.3,
+        on_change=lambda a, b: changes.append((a, b)),
+    )
+
+    limit.slow_down()
+    limit.slow_down()  # within the cooldown: ignored
+    assert limit.current == 24
+    await asyncio.sleep(0.25)
+    limit.slow_down()
+    assert limit.current == 18
+    assert changes == [(32, 24), (24, 18)]
+
+    await asyncio.sleep(0.35)  # calm for longer than grow_after
+    async with limit:
+        pass
+    assert limit.current == 19
+
+
+@pytest.mark.asyncio
+async def test_adaptive_limit_floor_and_blocking() -> None:
+    from utils.aio import AdaptiveLimit
+
+    limit = AdaptiveLimit(3, minimum=2, cooldown=0, grow_after=3600)
+    for _ in range(5):
+        limit.slow_down()
+    assert limit.current == 2
+
+    in_flight = 0
+    peak = 0
+
+    async def request() -> None:
+        nonlocal in_flight, peak
+        async with limit:
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+
+    await asyncio.gather(*(request() for _ in range(6)))
+    assert peak == 2

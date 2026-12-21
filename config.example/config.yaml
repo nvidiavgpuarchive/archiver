@@ -32,7 +32,7 @@ ia:
     <hr>
   use_proxy: False # using proxy may cause frequent large file upload timeout
   # Each upload connection to IA runs at roughly 1 MB/s, so these set the upload speed:
-  max_connections: 32 # upload connections at once, across all workers
+  max_connections: 32 # upload connections at once, across all workers; lowered automatically when IA says SlowDown
   connections_per_file: 8 # how many parts of one large file upload at once
 
 aws_s3:

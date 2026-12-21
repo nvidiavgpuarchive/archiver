@@ -27,9 +27,9 @@ import aiofiles
 import aiohttp
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-from errors import UploadError
+from errors import SlowDownError, UploadError
 from logger import get_logger
-from utils.aio import gather_or_cancel
+from utils.aio import AdaptiveLimit, gather_or_cancel
 from utils.files import byte_ranges, proj_path
 
 _logger = get_logger("ia uploader")
@@ -152,8 +152,10 @@ def _encode_header_value(value: str) -> str:
 class IAClient:
     """
     Share one client between all workers: it limits how many upload
-    connections are open at once (`max_connections`). IA serves each
-    connection at about 1 MB/s, so that limit sets the total upload speed.
+    connections are open at once. IA serves each connection at about 1 MB/s,
+    so that limit sets the total upload speed. It starts at `max_connections`,
+    drops when IA answers 503 SlowDown (too many requests in flight; IA
+    doesn't publish the number) and creeps back up while IA is happy.
     A large file uploads up to `connections_per_file` of its parts at once.
     Leave the keys empty for read-only use (get_info, verify_bucket).
     """
@@ -175,7 +177,9 @@ class IAClient:
         self._multipart_chunk_size = multipart_chunk_size
         self._connections_per_file = connections_per_file
 
-        self._connection_limit = asyncio.Semaphore(max_connections)
+        self._connection_limit = AdaptiveLimit(
+            max_connections, on_change=_log_connection_limit_change
+        )
         self._authorization = f"LOW {access_key}:{secret_key}"
         self._default_headers = {
             "x-amz-auto-make-bucket": "1",
@@ -321,11 +325,7 @@ class IAClient:
                     data=self._read_file(filepath),
                     proxy=self._proxy,
                 ) as resp:
-                    if resp.status >= 400:
-                        raise UploadError(
-                            f"Bad status code {resp.status}, resp {await resp.text()}, "
-                            f"when uploading {filepath}"
-                        )
+                    await self._check(resp, f"Uploading {filepath}")
         _logger.info(f"Successfully uploaded {filepath}.")
 
     async def multipart_upload_file(
@@ -401,10 +401,9 @@ class IAClient:
                 async with session.post(
                     url, headers=headers, proxy=self._proxy
                 ) as resp:
+                    await self._check(resp, "Starting a multipart upload")
                     body = await resp.text()
                     _logger.debug(f"Multipart init resp : {body} ")
-                    if resp.status >= 400:
-                        raise UploadError(f"Bad status code {resp.status}")
                     ns = {"ns": "http://s3.amazonaws.com/doc/2006-03-01/"}
                     return ElementTree.fromstring(body).find("ns:UploadId", ns).text
 
@@ -435,12 +434,9 @@ class IAClient:
                             headers=headers,
                             proxy=self._proxy,
                         ) as resp:
-                            if resp.status >= 400:
-                                raise UploadError(
-                                    f"Upload part '{filename}' part {part_number} to bucket "
-                                    f"{bucket} failed with status code {resp.status} and "
-                                    f"message '{await resp.text()}'"
-                                )
+                            await self._check(
+                                resp, f"Uploading part {part_number} of '{filename}'"
+                            )
                             etag = resp.headers.get("ETag")
                             _logger.debug(
                                 f"{part_number} is done, etag {etag}, chunksize {end - start}"
@@ -479,12 +475,11 @@ class IAClient:
                 async with session.post(
                     url, data=xml, headers=headers, proxy=self._proxy
                 ) as resp:
+                    await self._check(resp, "Completing a multipart upload")
                     text = await resp.text()
                     _logger.debug(
                         f"Complete upload request resp : {text} with status {resp.status}"
                     )
-                    if resp.status >= 400:
-                        raise UploadError(f"Bad status code {resp.status}")
                     return text
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
@@ -500,6 +495,20 @@ class IAClient:
                     if resp.status >= 400:
                         raise UploadError(f"Bad status code {resp.status}")
                     return text
+
+    async def _check(self, resp: aiohttp.ClientResponse, what: str) -> None:
+        """
+        Raise UploadError for an error response. A 503 SlowDown (too many
+        requests in flight) also lowers the connection limit and raises
+        SlowDownError.
+        """
+        if resp.status < 400:
+            return
+        text = await resp.text()
+        if resp.status == 503 and "SlowDown" in text:
+            self._connection_limit.slow_down()
+            raise SlowDownError(f"{what}: IA asked to slow down (503 SlowDown)")
+        raise UploadError(f"{what} failed with status {resp.status}: {text[:300]}")
 
     @staticmethod
     async def _read_file(
@@ -545,3 +554,10 @@ async def generate_placeholder() -> str:
     async with aiofiles.open(path, mode="wb") as f:
         await f.write("\n\n".join(paragraphs).encode("utf-8"))
     return path
+
+
+def _log_connection_limit_change(old: int, new: int) -> None:
+    if new < old:
+        _logger.info(f"IA asked to slow down: upload connections {old} -> {new}")
+    else:
+        _logger.info(f"No slow-downs lately: upload connections {old} -> {new}")

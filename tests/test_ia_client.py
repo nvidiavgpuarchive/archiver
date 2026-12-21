@@ -128,6 +128,20 @@ class FakeS3Server:
                 del self.misbehave[pattern]
                 if how == "hang":
                     await asyncio.sleep(3600)
+                if how == "slowdown":
+                    body = (
+                        b"<Error><Code>SlowDown</Code><Message>Please reduce your request "
+                        b"concurrency.</Message></Error>"
+                    )
+                    writer.write(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                    await writer.drain()
+                    writer.close()
+                    return
                 writer.write(
                     b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
                 )
@@ -245,7 +259,7 @@ def test_upload_time_limit_grows_with_size() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("how", ["fail", "hang"])
+@pytest.mark.parametrize("how", ["fail", "hang", "slowdown"])
 async def test_failed_or_stalled_part_is_retried(
     how: str,
     fake_s3: FakeS3Server,
@@ -307,3 +321,20 @@ async def test_parts_upload_in_parallel_within_limits(
         b"5",
         b"6",
     ]
+
+
+@pytest.mark.asyncio
+async def test_slowdown_lowers_the_connection_limit(
+    fake_s3: FakeS3Server, tmp_path: pytest.TempPathFactory
+) -> None:
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"x" * 9 * 1024**2)
+    fake_s3.misbehave = {"partNumber=2": "slowdown"}
+    client = IAClient(
+        "key", "secret", multipart_chunk_size=3 * 1024**2, max_connections=16
+    )
+
+    await create_item(client, [str(path)], multipart=True)
+
+    assert client._connection_limit.current == 12
+    assert len(fake_s3.complete_bodies) == 1  # the upload still completed

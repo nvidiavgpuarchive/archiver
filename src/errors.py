@@ -19,3 +19,7 @@ class UploadError(ArchiverError):
 
 class PortalError(ArchiverError):
     """The NVIDIA licensing portal (or its email verification) failed."""
+
+
+class SlowDownError(UploadError):
+    """The Internet Archive refused a request: too many in flight (503 SlowDown)."""
