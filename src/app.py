@@ -82,6 +82,8 @@ async def run_sync(
             config.ia.s3_access_key,
             config.ia.s3_secret_key,
             https_proxy=config.global_.https_proxy if config.ia.use_proxy else None,
+            max_connections=config.ia.max_connections,
+            connections_per_file=config.ia.connections_per_file,
         )
     if verifier_client is None:
         verifier_client = IAClient("", "", https_proxy=config.global_.https_proxy)

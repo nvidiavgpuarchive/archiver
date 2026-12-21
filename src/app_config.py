@@ -47,6 +47,11 @@ class IAConfig:
     collection: str
     common_description: str
     use_proxy: bool
+    # Upload connections to the Internet Archive at once (each runs at about
+    # 1 MB/s, so this caps the total upload speed), and how many of them one
+    # large file may use for its parts.
+    max_connections: int = 32
+    connections_per_file: int = 8
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,8 @@ def load_config(path: str | PathLike[str] | None = None) -> AppConfig:
             collection=ia_config["collection"],
             common_description=ia_config["common_description"],
             use_proxy=ia_config["use_proxy"],
+            max_connections=ia_config.get("max_connections", 32),
+            connections_per_file=ia_config.get("connections_per_file", 8),
         ),
         aws_s3=AwsS3Config(
             linux_json_path=aws_s3_config["linux_json_path"],

@@ -93,6 +93,10 @@ class FakeS3Server:
         # Request targets to misbehave on, once each: "fail" answers 500,
         # "hang" never answers.
         self.misbehave: dict[str, str] = {}
+        self.part_delay = 0.0  # seconds each part upload takes
+        self.parts_in_flight = 0
+        self.max_parts_in_flight = 0
+        self.complete_bodies: list[bytes] = []
 
     async def handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -105,9 +109,19 @@ class FakeS3Server:
             for k, v in (line.split(":", 1) for line in header_lines)
         }
         # The multipart init sends the file's Content-Length but no body.
+        body_in = b""
         if "content-length" in headers and not target.endswith("?uploads"):
-            await reader.readexactly(int(headers["content-length"]))
+            body_in = await reader.readexactly(int(headers["content-length"]))
         self.requests.append((method, target, headers))
+        if method == "POST" and "uploadId=" in target:
+            self.complete_bodies.append(body_in)
+        if "partNumber=" in target:
+            self.parts_in_flight += 1
+            self.max_parts_in_flight = max(
+                self.max_parts_in_flight, self.parts_in_flight
+            )
+            await asyncio.sleep(self.part_delay)
+            self.parts_in_flight -= 1
 
         for pattern, how in list(self.misbehave.items()):
             if pattern in target:
@@ -205,16 +219,14 @@ async def test_create_bucket_multipart(
 
     calls = [(m, t, h.get("content-length")) for m, t, h in fake_s3.requests]
     assert calls[0][0] == "PUT" and "/ph_" in calls[0][1]
-    assert calls[1:5] == [
-        ("POST", "/nvgpu_test-item/big.bin?uploads", str(9 * 1024**2)),
-        *[
-            (
-                "PUT",
-                f"/nvgpu_test-item/big.bin?uploadId=upload-1&partNumber={n}",
-                str(3 * 1024**2),
-            )
-            for n in (1, 2, 3)
-        ],
+    assert calls[1] == ("POST", "/nvgpu_test-item/big.bin?uploads", str(9 * 1024**2))
+    assert sorted(calls[2:5]) == [  # parts upload in parallel, in any order
+        (
+            "PUT",
+            f"/nvgpu_test-item/big.bin?uploadId=upload-1&partNumber={n}",
+            str(3 * 1024**2),
+        )
+        for n in (1, 2, 3)
     ]
     method, target, _ = calls[5]
     assert (method, target) == ("POST", "/nvgpu_test-item/big.bin?uploadId=upload-1")
@@ -253,7 +265,45 @@ async def test_failed_or_stalled_part_is_retried(
     part_requests = [
         t.rsplit("=", 1)[1] for _, t, _ in fake_s3.requests if "partNumber=" in t
     ]
-    assert part_requests == ["1", "2", "2", "3"]
+    assert sorted(part_requests) == ["1", "2", "2", "3"]
     assert any(
         t.endswith("?uploadId=upload-1") for m, t, _ in fake_s3.requests if m == "POST"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "max_connections, per_file, expected_parallel", [(32, 3, 3), (2, 8, 2), (32, 1, 1)]
+)
+async def test_parts_upload_in_parallel_within_limits(
+    max_connections: int,
+    per_file: int,
+    expected_parallel: int,
+    fake_s3: FakeS3Server,
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    import re
+
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"x" * 12 * 1024**2)  # 6 parts of 2 MB
+    fake_s3.part_delay = 0.3
+    client = IAClient(
+        "key",
+        "secret",
+        multipart_chunk_size=2 * 1024**2,
+        max_connections=max_connections,
+        connections_per_file=per_file,
+    )
+
+    await create_item(client, [str(path)], multipart=True)
+
+    assert fake_s3.max_parts_in_flight == expected_parallel
+    (complete,) = fake_s3.complete_bodies
+    assert re.findall(rb"<PartNumber>(\d+)</PartNumber>", complete) == [
+        b"1",
+        b"2",
+        b"3",
+        b"4",
+        b"5",
+        b"6",
+    ]

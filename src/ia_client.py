@@ -29,6 +29,7 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 
 from errors import UploadError
 from logger import get_logger
+from utils.aio import gather_or_cancel
 from utils.files import byte_ranges, proj_path
 
 _logger = get_logger("ia uploader")
@@ -150,12 +151,13 @@ def _encode_header_value(value: str) -> str:
 
 class IAClient:
     """
-    Requests are stateless, so several clients can be used at once; clients
-    sharing an access key share a limit of 8 concurrent upload connections.
+    Share one client between all workers: it limits how many upload
+    connections are open at once (`max_connections`). IA serves each
+    connection at about 1 MB/s, so that limit sets the total upload speed.
+    A large file uploads up to `connections_per_file` of its parts at once.
     Leave the keys empty for read-only use (get_info, verify_bucket).
     """
 
-    _connection_limits: dict[str, asyncio.Semaphore] = {}
     total_bytes_uploaded = 0  # across all clients, for the speed display
 
     def __init__(
@@ -164,15 +166,16 @@ class IAClient:
         secret_key: str,
         https_proxy: str | None = None,
         multipart_chunk_size: int = MULTIPART_PART_SIZE,
+        max_connections: int = 32,
+        connections_per_file: int = 8,
     ) -> None:
         self._access_key = access_key
         self._secret_key = secret_key
         self._proxy = https_proxy
         self._multipart_chunk_size = multipart_chunk_size
+        self._connections_per_file = connections_per_file
 
-        self._connection_limit = IAClient._connection_limits.setdefault(
-            access_key, asyncio.Semaphore(8)
-        )
+        self._connection_limit = asyncio.Semaphore(max_connections)
         self._authorization = f"LOW {access_key}:{secret_key}"
         self._default_headers = {
             "x-amz-auto-make-bucket": "1",
@@ -328,19 +331,34 @@ class IAClient:
     async def multipart_upload_file(
         self, bucket: str, filepath: str, headers: dict[str, str] | None = None
     ) -> None:
-        """Upload one file in parts of `multipart_chunk_size`, aborting the upload on failure."""
+        """
+        Upload one file in parts of `multipart_chunk_size`, up to
+        `connections_per_file` parts at once. If a part fails for good, the
+        other parts are cancelled and the upload is aborted.
+        """
         upload_id = await self._multipart_init(bucket, filepath, headers)
         try:
             total_size = os.path.getsize(filepath)
             num_parts = math.ceil(total_size / self._multipart_chunk_size)
-            parts = []
-            for part_number, (start, end) in enumerate(
-                byte_ranges(total_size, num_parts), start=1
-            ):
-                etag = await self._multipart_upload_part(
-                    bucket, filepath, upload_id, part_number, start, end
+            parts_in_flight = asyncio.Semaphore(self._connections_per_file)
+
+            async def upload_part(
+                part_number: int, start: int, end: int
+            ) -> dict[str, Any]:
+                async with parts_in_flight:
+                    etag = await self._multipart_upload_part(
+                        bucket, filepath, upload_id, part_number, start, end
+                    )
+                return {"part_number": part_number, "etag": etag}
+
+            parts = await gather_or_cancel(
+                *(
+                    upload_part(part_number, start, end)
+                    for part_number, (start, end) in enumerate(
+                        byte_ranges(total_size, num_parts), start=1
+                    )
                 )
-                parts.append({"part_number": part_number, "etag": etag})
+            )
             await self._multipart_complete(bucket, filepath, upload_id, parts)
         except Exception as e:
             try:
