@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from conftest import make_meta
+from conftest import make_meta, s3_meta
 from ranged_handler import RangeRequestHandler
 
 import app
@@ -33,7 +33,7 @@ from app_config import (
     NvidiaPortalConfig,
 )
 from db import VerificationState
-from domain import SOURCE_NVIDIA, DownloadInfo, MetaInfo
+from domain import SOURCE_AWS_S3, SOURCE_NVIDIA, DownloadInfo, MetaInfo
 from worker import Worker, WorkerPool
 
 
@@ -202,6 +202,35 @@ async def test_sync_skips_blacklisted_drivers_and_finishes(
 
     assert db.get_states_count()[VerificationState.COMPLETE] == 1
     assert len(ia.items) == 1  # "gone" was never tried
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_wait_for_the_other_sources_drivers(
+    empty_db: None, file_server: tuple[str, str], tmp_path: pytest.TempPathFactory
+) -> None:
+    # An AWS driver that failed before: an NVIDIA sync neither retries it nor
+    # waits for it (it used to wait forever).
+    db.sync_meta_to_db([s3_meta("gaming")], SOURCE_AWS_S3)
+    db.reserve_archive_entry("gaming", "item_gaming")
+    db.mark_incomplete("item_gaming")
+    folder, base_url = file_server
+    make_zip(folder, "driver-a.zip")
+    ia = FakeIAClient()
+
+    await asyncio.wait_for(
+        app.run_sync(
+            FakeSource({"a": f"{base_url}/driver-a.zip"}),
+            make_config(str(tmp_path / "downloads")),
+            uploader=ia,
+            verifier_client=ia,
+            verify_every=1,
+        ),
+        timeout=60,
+    )
+
+    states = db.get_states_count()
+    assert states[VerificationState.COMPLETE] == 1
+    assert states[VerificationState.INCOMPLETE] == 1  # the AWS one, untouched
 
 
 @pytest.mark.asyncio

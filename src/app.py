@@ -92,12 +92,19 @@ async def run_sync(
     if verifier_client is None:
         verifier_client = IAClient("", "", https_proxy=config.global_.https_proxy)
 
-    def blacklisted() -> frozenset[str]:
-        if source.name != SOURCE_NVIDIA:
-            return frozenset()
-        return live_config.current.nvidia_blacklist.download_ids
+    # Drivers this run neither queues nor waits for: the other source's (an
+    # AWS sync doesn't wait on NVIDIA's drivers, nor the reverse) and, for
+    # NVIDIA, the blacklist.
+    other_sources = frozenset(
+        await asyncio.to_thread(db.download_ids_not_from, source.name)
+    )
 
-    ui = TerminalUI(skipped=blacklisted)
+    def skipped() -> frozenset[str]:
+        if source.name != SOURCE_NVIDIA:
+            return other_sources
+        return other_sources | live_config.current.nvidia_blacklist.download_ids
+
+    ui = TerminalUI(skipped=skipped)
     shutdown = asyncio.Event()
     previous_sigint_handler = signal.signal(
         signal.SIGINT, ShutdownSignalHandler(shutdown, ui)
@@ -126,7 +133,7 @@ async def run_sync(
 
     try:
         await _log_in_and_sync(source)
-        await _feed_workers(source, queue, workers, shutdown, blacklisted)
+        await _feed_workers(source, queue, workers, shutdown, skipped)
     except Exception as e:
         _logger.critical(f"Unexpected exception '{e}', quitting.")
         traceback.print_exc()
@@ -158,11 +165,11 @@ async def _feed_workers(
     queue: asyncio.Queue[QueueItem],
     workers: WorkerPool,
     shutdown: asyncio.Event,
-    blacklisted: Callable[[], frozenset[str]],
+    skipped: Callable[[], frozenset[str]],
 ) -> None:
     """
-    Whenever a worker is free, queue the next driver; return once all are
-    verified, leaving out blacklisted ones.
+    Whenever a worker is free, queue the next driver; return once all of
+    this source's drivers are verified, leaving out the `skipped` ones.
     """
     status_log = Every(30)
     login_check = Every(LOGIN_CHECK_INTERVAL)
@@ -179,7 +186,7 @@ async def _feed_workers(
                 _logger.debug("No idle workers, standby.")
             continue
 
-        skip = blacklisted()
+        skip = skipped()
         states = await asyncio.to_thread(db.get_states_count, skip)
         total = await asyncio.to_thread(db.get_meta_count, skip)
         if states[VerificationState.COMPLETE] >= total:

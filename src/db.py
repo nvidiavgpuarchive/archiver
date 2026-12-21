@@ -235,6 +235,12 @@ def get_meta_count(skip: Collection[str] = ()) -> int:
 
 
 @orm.db_session
+def download_ids_not_from(source: str) -> list[str]:
+    """The downloadIds of every other source's drivers."""
+    return [m.downloadId for m in DriverMeta.select() if source_of(m) != source]
+
+
+@orm.db_session
 def next_task(source: str, skip: Collection[str] = ()) -> MetaInfo | None:
     """
     The next driver from `source` to download, in this order of priority:
