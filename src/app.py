@@ -150,7 +150,7 @@ async def _feed_workers(
 
         if not any(worker.is_idle() for worker in workers):
             if status_log.due():
-                _logger.info("No idle workers, standby.")
+                _logger.debug("No idle workers, standby.")
             continue
 
         states = await asyncio.to_thread(db.get_states_count)
@@ -165,14 +165,14 @@ async def _feed_workers(
         )
         if in_progress_or_done >= total:
             if status_log.due():
-                _logger.info("No new tasks to queue, standby.")
+                _logger.debug("No new tasks to queue, standby.")
             continue
 
         try:
             meta = await asyncio.to_thread(db.next_task, source.name)
             if not meta:
                 if status_log.due():
-                    _logger.info(f"No {source.name} tasks to queue, standby.")
+                    _logger.debug(f"No {source.name} tasks to queue, standby.")
                 continue
             download = await source.get_download_url(meta["downloadId"])
         except Exception as e:

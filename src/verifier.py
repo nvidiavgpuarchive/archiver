@@ -65,9 +65,9 @@ class Verifier:
         states = await asyncio.to_thread(db.get_states_count)
         unverified_count = states[VerificationState.NOT_VERIFIED]
         if self._status_log.due():
-            self._logger.info(
-                f"Verification worker running, {unverified_count} to verify."
-            )
+            # Nothing to verify is the usual idle state: only worth a debug line.
+            log = self._logger.info if unverified_count else self._logger.debug
+            log(f"Verification worker running, {unverified_count} to verify.")
         if not unverified_count:
             self._state = WorkerState.IDLE
             return
