@@ -1,0 +1,60 @@
+# ru translations for docgen (templates/*.md and docgen.FIELD_LABELS),
+# keyed by the English text. A missing entry shows in English.
+Actions: Действия
+View Details: Подробнее
+Last Updated: Последнее обновление
+Latest Entry: Последняя запись
+Count: Количество
+View Latest: Последний выпуск
+Browse: Открыть
+'Also in:': 'На других языках:'
+No Title: Без названия
+File Size: Размер файла
+Torrent: Торрент
+HTTP Link: Ссылка HTTP
+Internet Archive: Internet Archive
+Download: Скачать
+View Page: Открыть страницу
+Meta: Метаданные
+Zip Content: Содержимое архива
+MD5 Checksum: Контрольная сумма MD5
+Total Size: Общий размер
+Duplicate Ratio: Доля дубликатов
+Driver Counts: Драйверов
+Cloud Gaming Driver Count: Драйверов облачного гейминга
+Non-Driver Count: Прочих файлов
+About: О проекте
+? The **vGPU Archive Index** is an open catalog of NVIDIA vGPU drivers and related files preserved for archival and reference use. Entries include release metadata, checksums, Internet Archive download links, and file listings where available.
+: '**Индекс архива vGPU** — открытый каталог драйверов NVIDIA vGPU и связанных с ними файлов, сохранённых для архивных и справочных целей. Записи содержат метаданные выпуска, контрольные суммы, ссылки на скачивание из Internet Archive и, если есть, список файлов.'
+? The index is generated from the archive database and updated periodically after files are downloaded, uploaded, and verified.
+: Индекс создаётся из базы данных архива и регулярно обновляется после того, как файлы скачаны, загружены и проверены.
+? Driver names and descriptions are NVIDIA's own and are kept in English, so that they match NVIDIA's documentation and file names.
+: Названия и описания драйверов взяты у NVIDIA и оставлены на английском, чтобы они совпадали с документацией и именами файлов NVIDIA.
+Web Index: Веб-индекс
+'For faster search and filtering, use the web interface:': 'Для более быстрого поиска и фильтрации используйте веб-интерфейс:'
+Enter Web Search: Открыть веб-поиск
+You can also browse the Markdown index below.: Ниже также можно просматривать индекс в формате Markdown.
+How to Use This Index: Как пользоваться индексом
+Choose a section and platform from the tables below.: Выберите раздел и платформу в таблицах ниже.
+Open a detail page to view metadata, checksums, filenames, and download links.: Откройте страницу записи, чтобы увидеть метаданные, контрольные суммы, имена файлов и ссылки для скачивания.
+Prefer torrent downloads when possible; Internet Archive provides both torrent and HTTP options.: 'По возможности скачивайте через торрент: Internet Archive предлагает и торрент, и HTTP.'
+Index: Индекс
+Drivers: Драйверы
+Non-Drivers / Misc: Прочие файлы
+Cloud Gaming Drivers: Драйверы для облачного гейминга
+? These drivers are indexed from NVIDIA's public [AWS S3 gaming driver listing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html). They provide host and GRID vGaming support for devices including Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000, RTX 6000.
+: Эти драйверы взяты из публичного [списка игровых драйверов NVIDIA в AWS S3](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html). Они обеспечивают поддержку хоста и GRID vGaming для устройств, включая Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000 и RTX 6000.
+NVIDIA vGPU Archive is a project inspired by <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>: NVIDIA vGPU Archive — проект, вдохновлённый <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>
+Category: Категория
+Checksum Format: Формат контрольной суммы
+Description: Описание
+Download Type: Тип загрузки
+Extra: Дополнительно
+Link Type: Тип ссылки
+Name: Название
+Platform Name: Платформа
+Platform Version: Версия платформы
+Product Families: Семейства продуктов
+Product Name: Продукт
+Release Date: Дата выпуска
+Version: Версия

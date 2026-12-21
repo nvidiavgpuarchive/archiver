@@ -1,0 +1,60 @@
+# fr translations for docgen (templates/*.md and docgen.FIELD_LABELS),
+# keyed by the English text. A missing entry shows in English.
+Actions: Actions
+View Details: Voir les détails
+Last Updated: Dernière mise à jour
+Latest Entry: Dernière entrée
+Count: Nombre
+View Latest: Voir la plus récente
+Browse: Parcourir
+'Also in:': 'Également en :'
+No Title: Sans titre
+File Size: Taille du fichier
+Torrent: Torrent
+HTTP Link: Lien HTTP
+Internet Archive: Internet Archive
+Download: Télécharger
+View Page: Voir la page
+Meta: Métadonnées
+Zip Content: Contenu du zip
+MD5 Checksum: Somme de contrôle MD5
+Total Size: Taille totale
+Duplicate Ratio: Taux de doublons
+Driver Counts: Pilotes
+Cloud Gaming Driver Count: Pilotes cloud gaming
+Non-Driver Count: Autres fichiers
+About: À propos
+? The **vGPU Archive Index** is an open catalog of NVIDIA vGPU drivers and related files preserved for archival and reference use. Entries include release metadata, checksums, Internet Archive download links, and file listings where available.
+: L’**index de l’archive vGPU** est un catalogue ouvert des pilotes NVIDIA vGPU et des fichiers associés, conservés à des fins d’archivage et de référence. Chaque entrée comprend les métadonnées de publication, les sommes de contrôle, les liens de téléchargement Internet Archive et, quand elle existe, la liste des fichiers.
+? The index is generated from the archive database and updated periodically after files are downloaded, uploaded, and verified.
+: L’index est généré à partir de la base de données de l’archive et mis à jour régulièrement, une fois les fichiers téléchargés, envoyés et vérifiés.
+? Driver names and descriptions are NVIDIA's own and are kept in English, so that they match NVIDIA's documentation and file names.
+: Les noms et descriptions des pilotes sont ceux de NVIDIA et restent en anglais, pour correspondre à sa documentation et aux noms de fichiers.
+Web Index: Index web
+'For faster search and filtering, use the web interface:': 'Pour rechercher et filtrer plus rapidement, utilisez l’interface web :'
+Enter Web Search: Ouvrir la recherche web
+You can also browse the Markdown index below.: Vous pouvez aussi parcourir l’index Markdown ci-dessous.
+How to Use This Index: Utiliser cet index
+Choose a section and platform from the tables below.: Choisissez une section et une plateforme dans les tableaux ci-dessous.
+Open a detail page to view metadata, checksums, filenames, and download links.: Ouvrez une page de détails pour voir les métadonnées, les sommes de contrôle, les noms de fichiers et les liens de téléchargement.
+Prefer torrent downloads when possible; Internet Archive provides both torrent and HTTP options.: Privilégiez le torrent quand c’est possible ; Internet Archive propose à la fois le torrent et le HTTP.
+Index: Index
+Drivers: Pilotes
+Non-Drivers / Misc: Autres fichiers / Divers
+Cloud Gaming Drivers: Pilotes cloud gaming
+? These drivers are indexed from NVIDIA's public [AWS S3 gaming driver listing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html). They provide host and GRID vGaming support for devices including Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000, RTX 6000.
+: Ces pilotes proviennent de la [liste publique des pilotes de jeu sur AWS S3](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html) de NVIDIA. Ils assurent la prise en charge hôte et GRID vGaming de cartes comme les Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000 et RTX 6000.
+NVIDIA vGPU Archive is a project inspired by <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>: NVIDIA vGPU Archive est un projet inspiré par <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>
+Category: Catégorie
+Checksum Format: Format de somme de contrôle
+Description: Description
+Download Type: Type de téléchargement
+Extra: Informations supplémentaires
+Link Type: Type de lien
+Name: Nom
+Platform Name: Plateforme
+Platform Version: Version de la plateforme
+Product Families: Familles de produits
+Product Name: Nom du produit
+Release Date: Date de publication
+Version: Version

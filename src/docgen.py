@@ -7,6 +7,12 @@ nvidiavgpuarchive/index repository) from the verified database entries.
     <docdir>/details/<id>.md      one page per archived file
     <docdir>/dump.json            the raw entries (db.dump_completed_to_json)
 
+and the same pages in each other language of LANGUAGES: README.<lang>.md,
+i18n/<lang>/index/..., i18n/<lang>/details/... Every page links its other
+languages. Templates mark text with _("..."); the translations are in
+templates/i18n/<lang>.yaml, keyed by the English text. Driver names and
+descriptions come from NVIDIA and stay in English.
+
 Each category's entries are split into a tree: first by category, then by the
 fields in its partition order (platform, platform version, ...). A group with
 15 entries or fewer, or at the deepest level, becomes a plain file list,
@@ -20,12 +26,15 @@ import json
 import os
 import shutil
 import time
-from dataclasses import dataclass
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from math import floor
 from os.path import join
 from typing import Any, TypedDict
 
+import yaml
 from jinja2 import Environment, FileSystemLoader
 
 import db
@@ -79,6 +88,74 @@ CATEGORIES = [
     Category("GamingDriver", "gaming_driver", ["category", "platformName"]),
 ]
 
+# Labels for the metadata fields, in English (translated like other text).
+FIELD_LABELS = {
+    "category": "Category",
+    "checksumFormat": "Checksum Format",
+    "description": "Description",
+    "downloadType": "Download Type",
+    "extra": "Extra",
+    "linkType": "Link Type",
+    "name": "Name",
+    "platformName": "Platform Name",
+    "platformVersion": "Platform Version",
+    "productFamilies": "Product Families",
+    "productName": "Product Name",
+    "releaseDate": "Release Date",
+    "version": "Version",
+}
+
+
+@dataclass(frozen=True)
+class Language:
+    code: str
+    name: str  # in the language itself
+    # The web index's language (its #fragment), if it has this one.
+    web_index_fragment: str = ""
+    translations: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def is_default(self) -> bool:
+        return self.code == "en"
+
+    def gettext(self, text: str) -> str:
+        return self.translations.get(text, text)
+
+    def path(self, path: str) -> str:
+        """Where a page (as the English edition names it) is in this language."""
+        if path == "README.md":
+            return path if self.is_default else f"README.{self.code}.md"
+        return path if self.is_default else f"i18n/{self.code}/{path}"
+
+
+LANGUAGES = [
+    Language("en", "English"),
+    Language("zh-CN", "简体中文", "#zh-Hans"),
+    Language("fr", "Français", "#fr"),
+    Language("es", "Español", "#es"),
+    Language("ru", "Русский"),
+]
+
+
+def load_languages() -> list[Language]:
+    """LANGUAGES with their translations from templates/i18n/."""
+    languages = []
+    for language in LANGUAGES:
+        translations = {}
+        if not language.is_default:
+            with open(proj_path(f"templates/i18n/{language.code}.yaml")) as f:
+                translations = yaml.safe_load(f) or {}
+        languages.append(
+            Language(
+                language.code,
+                language.name,
+                language.web_index_fragment,
+                translations,
+            )
+        )
+    return languages
+
+
 # The category level is the README itself, so breadcrumbs collapse it into a
 # link to the README.
 _COLLAPSED_LEVELS = 1
@@ -112,7 +189,14 @@ class DocGen:
     def __init__(self, docdir: str) -> None:
         self._docdir = docdir
         self._logger = get_logger("docgen")
-        self._env = Environment(loader=FileSystemLoader(proj_path("templates")))
+        self._env = Environment(
+            loader=FileSystemLoader(proj_path("templates")),
+            extensions=["jinja2.ext.i18n"],
+            keep_trailing_newline=True,
+        )
+        self._env.filters["badge_text"] = _badge_text
+        self._languages = load_languages()
+        self._use_language(self._languages[0])
 
         os.makedirs(docdir, exist_ok=True)
         # The .docgen marker shows the folder is ours, so it's safe to clear.
@@ -123,6 +207,7 @@ class DocGen:
 
         remove_dir(join(docdir, "details"))
         remove_dir(join(docdir, "index"))
+        remove_dir(join(docdir, "i18n"))
 
     def generate(self) -> None:
         self._logger.info("Dumping completed entries to json file... ")
@@ -139,11 +224,16 @@ class DocGen:
             trees[category.name] = _partition(
                 entries, identifiers, category.partition_order
             )
-        for category in CATEGORIES:
-            self._write_pages(trees[category.name], entries, category.partition_order)
+        for language in self._languages:
+            self._logger.info(f"Writing the {language.name} pages...")
+            self._use_language(language)
+            for category in CATEGORIES:
+                self._write_pages(
+                    trees[category.name], entries, category.partition_order
+                )
+            self._write_readme(trees, entries)
 
-        self._logger.info("Generating README and static files...")
-        self._write_readme(trees, entries)
+        self._logger.info("Copying static files...")
         self._copy_static_files()
         self._logger.info("Done.")
 
@@ -157,7 +247,7 @@ class DocGen:
         md5s = [e["file"]["md5"] for e in entries.values()]
 
         readme_meta = {
-            "last_updated": newest["entry"]["meta"]["releaseDate"] if newest else "",
+            "last_updated": newest["meta"]["releaseDate"] if newest else "",
             "total_size": sum(e["file"]["size"] for e in entries.values()),
             # "%25" is a URL-encoded "%": the value goes into a shields.io badge URL.
             "duplicate_ratio": f"{round((1 - len(set(md5s)) / len(md5s)) * 100, 2)}%25",
@@ -167,23 +257,24 @@ class DocGen:
             subtree = trees[category.name].get(category.name, {})
             readme_meta[f"{category.template_prefix}_count"] = _count_leaves(subtree)
             template_args[f"{category.template_prefix}_indexes"] = [
-                {
-                    "option_value": option,
-                    "nextlevel_url": "/" + _index_path([category.name, option]),
-                    "result_cnt": _count_leaves(branch),
-                    "newest_entry": _newest_entry(
-                        branch, entries, category.partition_order
-                    ),
-                }
+                self._index_row(
+                    option,
+                    [category.name, option],
+                    branch,
+                    entries,
+                    category.partition_order,
+                )
                 for option, branch in subtree.items()
             ]
 
-        with open_for_writing(join(self._docdir, "README.md")) as f:
-            f.write(
-                self._env.get_template("readme.md").render(
-                    readme_meta=readme_meta, **template_args
-                )
-            )
+        self._render(
+            "readme.md",
+            "README.md",
+            readme_meta=readme_meta,
+            web_index_url="https://nvidiavgpuarchive.github.io/"
+            + self._lang.web_index_fragment,
+            **template_args,
+        )
 
     def _write_pages(
         self, tree: Tree, entries: dict[str, JinjaEntry], partition_order: list[str]
@@ -207,12 +298,11 @@ class DocGen:
     def _write_detail_page(
         self, entry: JinjaEntry, trail: list[str], partition_order: list[str]
     ) -> None:
-        path = _detail_path(entry)
         self._render(
             "details.md",
-            path,
+            _detail_path(entry),
             entry=entry,
-            breadcrumbs=_breadcrumbs(trail, partition_order, entry),
+            breadcrumbs=self._breadcrumbs(trail, partition_order, entry),
         )
 
     def _write_filelist_page(
@@ -227,11 +317,8 @@ class DocGen:
         self._render(
             "filelist.md",
             _index_path(trail),
-            filelists=[
-                {"entry": entries[i], "url": "/" + _detail_path(entries[i])}
-                for i in identifiers
-            ],
-            breadcrumbs=_breadcrumbs(trail, partition_order),
+            filelists=[self._listfile(entries[i]) for i in identifiers],
+            breadcrumbs=self._breadcrumbs(trail, partition_order),
         )
 
     def _write_index_page(
@@ -247,22 +334,89 @@ class DocGen:
             "index.md",
             _index_path(trail),
             indexes=[
-                {
-                    "option_value": option,
-                    "nextlevel_url": "/" + _index_path(trail + [option]),
-                    "result_cnt": _count_leaves(branch),
-                    "newest_entry": _newest_entry(branch, entries, partition_order),
-                }
+                self._index_row(
+                    option, trail + [option], branch, entries, partition_order
+                )
                 for option, branch in node.items()
             ],
-            breadcrumbs=_breadcrumbs(trail, partition_order),
+            breadcrumbs=self._breadcrumbs(trail, partition_order),
             cur_option=partition_order[len(trail)],
         )
 
+    # Languages and links
+    ##
+
+    def _use_language(self, language: Language) -> None:
+        """Render the following pages in `language`."""
+        self._lang = language
+        self._env.install_gettext_callables(  # type: ignore[attr-defined]
+            language.gettext,
+            lambda singular, plural, n: language.gettext(
+                singular if n == 1 else plural
+            ),
+            newstyle=False,
+        )
+        self._env.globals["field_label"] = lambda key: language.gettext(
+            FIELD_LABELS.get(key, key)
+        )
+        self._env.globals["language"] = language
+
+    def _url(self, path: str) -> str:
+        """The link to a page in the current language (`path` as in English)."""
+        return "/" + self._lang.path(path)
+
+    def _listfile(self, entry: JinjaEntry) -> JinjaListfile:
+        return {"entry": entry, "url": self._url(_detail_path(entry))}
+
+    def _index_row(
+        self,
+        option: str,
+        trail: list[str],
+        branch: Tree,
+        entries: dict[str, JinjaEntry],
+        partition_order: list[str],
+    ) -> JinjaIndex:
+        newest = _newest_entry(branch, entries, partition_order)
+        return {
+            "option_value": option,
+            "nextlevel_url": self._url(_index_path(trail)),
+            "result_cnt": _count_leaves(branch),
+            "newest_entry": self._listfile(newest) if newest else None,
+        }
+
+    def _breadcrumbs(
+        self,
+        trail: list[str],
+        partition_order: list[str],
+        entry: JinjaEntry | None = None,
+    ) -> list[JinjaBreadcrumb]:
+        return [
+            {"name": crumb["name"], "url": self._url(crumb["path"])}
+            for crumb in _breadcrumbs(
+                trail,
+                partition_order,
+                entry,
+                field_label=self._env.globals["field_label"],  # type: ignore[arg-type]
+            )
+        ]
+
     def _render(self, template: str, path: str, **variables: Any) -> None:
-        with open_for_writing(join(self._docdir, path)) as f:
-            f.write(self._env.get_template(template).render(**variables))
-        self._logger.debug(f"Wrote '{path}'")
+        """Write the page at `path` (as in English) in the current language."""
+        languages = [
+            {
+                "name": language.name,
+                "url": "/" + language.path(path),
+                "current": language == self._lang,
+            }
+            for language in self._languages
+        ]
+        with open_for_writing(join(self._docdir, self._lang.path(path))) as f:
+            f.write(
+                self._env.get_template(template).render(
+                    languages=languages, **variables
+                )
+            )
+        self._logger.debug(f"Wrote '{self._lang.path(path)}'")
 
     def _copy_static_files(self) -> None:
         static_dir = proj_path("templates/static")
@@ -367,7 +521,7 @@ def _count_leaves(tree: Tree) -> int:
 
 def _newest_entry(
     tree: Tree, entries: dict[str, JinjaEntry], partition_order: list[str]
-) -> JinjaListfile | None:
+) -> JinjaEntry | None:
     """The entry with the latest release date (ties go to the first in sort order), or None."""
     candidates = [entries[i] for i in _leaves(tree)]
     if not candidates:
@@ -380,7 +534,7 @@ def _newest_entry(
         (e for e in candidates if e["meta"]["releaseDate"] == newest_date),
         key=lambda e: tuple(_sort_key(e["meta"].get(f, "")) for f in partition_order),
     )
-    return {"entry": newest, "url": "/" + _detail_path(newest)}
+    return newest
 
 
 # Paths and breadcrumbs
@@ -396,31 +550,44 @@ def _index_path(trail: list[str]) -> str:
     return "index/" + "/".join(map(sanitize_filename, trail)) + ".md"
 
 
+class Crumb(TypedDict):
+    name: str
+    path: str  # the page, as the English edition names it
+
+
 def _breadcrumbs(
-    trail: list[str], partition_order: list[str], entry: JinjaEntry | None = None
-) -> list[JinjaBreadcrumb]:
+    trail: list[str],
+    partition_order: list[str],
+    entry: JinjaEntry | None = None,
+    field_label: Callable[[str], str] = lambda key: FIELD_LABELS.get(key, key),
+) -> list[Crumb]:
     """
     Links from the README down to the current page. Bare numbers and "OTHER"
-    are shown with their field name ("version : 17.1") so they make sense.
+    are shown with their field's label ("Version : 17.1") so they make sense.
     """
     names = [
         (
-            f"{partition_order[i]} : {option}"
+            f"{field_label(partition_order[i])} : {option}"
             if is_number(option) or option == "OTHER"
             else option
         )
         for i, option in enumerate(trail)
     ]
-    crumbs: list[JinjaBreadcrumb] = [
-        {"name": names[i], "url": "/README.md"}
+    crumbs: list[Crumb] = [
+        {"name": names[i], "path": "README.md"}
         for i in range(min(len(trail), _COLLAPSED_LEVELS))
     ]
     crumbs += [
-        {"name": names[i], "url": "/" + _index_path(trail[: i + 1])}
+        {"name": names[i], "path": _index_path(trail[: i + 1])}
         for i in range(_COLLAPSED_LEVELS, len(trail))
     ]
     if entry:
         crumbs.append(
-            {"name": entry["meta"]["description"], "url": "/" + _detail_path(entry)}
+            {"name": entry["meta"]["description"], "path": _detail_path(entry)}
         )
     return crumbs
+
+
+def _badge_text(text: Any) -> str:
+    """Badge text for a shields-style URL path: non-ASCII percent-encoded, "/" escaped."""
+    return urllib.parse.quote(str(text), safe=" !$&'()*+,;=:@-._~%")

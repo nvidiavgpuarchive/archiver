@@ -99,7 +99,7 @@ uv run pre-commit install
 | `src/verifier.py` | Confirm uploads on the Internet Archive |
 | `src/db.py` | Database models and all queries |
 | `src/downloader.py`, `src/ia_client.py` | Chunked HTTP downloads; Internet Archive uploads |
-| `src/docgen.py`, `templates/` | The published Markdown index |
+| `src/docgen.py`, `templates/` | The published Markdown index, in English and in the languages of `docgen.LANGUAGES` (translations in `templates/i18n/<lang>.yaml`, keyed by the English text) |
 | `src/tui.py`, `src/logger.py` | Terminal display and logging |
 
 ### Database migration

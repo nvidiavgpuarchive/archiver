@@ -1,0 +1,60 @@
+# zh-CN translations for docgen (templates/*.md and docgen.FIELD_LABELS),
+# keyed by the English text. A missing entry shows in English.
+Actions: 操作
+View Details: 查看详情
+Last Updated: 最后更新
+Latest Entry: 最新条目
+Count: 数量
+View Latest: 查看最新
+Browse: 浏览
+'Also in:': 其他语言：
+No Title: 无标题
+File Size: 文件大小
+Torrent: 种子
+HTTP Link: HTTP 链接
+Internet Archive: 互联网档案馆
+Download: 下载
+View Page: 查看页面
+Meta: 元数据
+Zip Content: 压缩包内容
+MD5 Checksum: MD5 校验和
+Total Size: 总大小
+Duplicate Ratio: 重复率
+Driver Counts: 驱动数量
+Cloud Gaming Driver Count: 云游戏驱动数量
+Non-Driver Count: 非驱动数量
+About: 简介
+? The **vGPU Archive Index** is an open catalog of NVIDIA vGPU drivers and related files preserved for archival and reference use. Entries include release metadata, checksums, Internet Archive download links, and file listings where available.
+: '**vGPU 归档索引**是一个开放的 NVIDIA vGPU 驱动及相关文件目录，这些文件为存档和参考用途而保存。每个条目都包含发布元数据、校验和、互联网档案馆下载链接，以及（如有）文件列表。'
+? The index is generated from the archive database and updated periodically after files are downloaded, uploaded, and verified.
+: 索引由归档数据库生成，并在文件下载、上传和校验完成后定期更新。
+? Driver names and descriptions are NVIDIA's own and are kept in English, so that they match NVIDIA's documentation and file names.
+: 驱动名称和描述来自 NVIDIA，保留英文原文，以便与 NVIDIA 的文档和文件名对应。
+Web Index: 网页索引
+'For faster search and filtering, use the web interface:': 如需更快地搜索和筛选，请使用网页界面：
+Enter Web Search: 进入网页搜索
+You can also browse the Markdown index below.: 也可以浏览下方的 Markdown 索引。
+How to Use This Index: 如何使用本索引
+Choose a section and platform from the tables below.: 从下方表格中选择分类和平台。
+Open a detail page to view metadata, checksums, filenames, and download links.: 打开详情页可查看元数据、校验和、文件名和下载链接。
+Prefer torrent downloads when possible; Internet Archive provides both torrent and HTTP options.: 尽量使用种子下载；互联网档案馆同时提供种子和 HTTP 下载。
+Index: 索引
+Drivers: 驱动
+Non-Drivers / Misc: 非驱动 / 其他
+Cloud Gaming Drivers: 云游戏驱动
+? These drivers are indexed from NVIDIA's public [AWS S3 gaming driver listing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html). They provide host and GRID vGaming support for devices including Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000, RTX 6000.
+: 这些驱动收录自 NVIDIA 公开的 [AWS S3 游戏驱动列表](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html)，为 Tesla P40、P4、T10、T4、V100 PCIE 32GB、RTX 8000、RTX 6000 等设备提供宿主机和 GRID vGaming 支持。
+NVIDIA vGPU Archive is a project inspired by <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>: NVIDIA vGPU Archive 是一个受 <a href = "https://msdn.itellyou.cn/" >MSDN, 我告诉你</a> 启发的项目
+Category: 分类
+Checksum Format: 校验和格式
+Description: 描述
+Download Type: 下载类型
+Extra: 附加信息
+Link Type: 链接类型
+Name: 名称
+Platform Name: 平台名称
+Platform Version: 平台版本
+Product Families: 产品系列
+Product Name: 产品名称
+Release Date: 发布日期
+Version: 版本

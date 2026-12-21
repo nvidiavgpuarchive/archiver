@@ -1,0 +1,60 @@
+# es translations for docgen (templates/*.md and docgen.FIELD_LABELS),
+# keyed by the English text. A missing entry shows in English.
+Actions: Acciones
+View Details: Ver detalles
+Last Updated: Última actualización
+Latest Entry: Última entrada
+Count: Cantidad
+View Latest: Ver la más reciente
+Browse: Explorar
+'Also in:': 'También en:'
+No Title: Sin título
+File Size: Tamaño del archivo
+Torrent: Torrent
+HTTP Link: Enlace HTTP
+Internet Archive: Internet Archive
+Download: Descargar
+View Page: Ver página
+Meta: Metadatos
+Zip Content: Contenido del zip
+MD5 Checksum: Suma de verificación MD5
+Total Size: Tamaño total
+Duplicate Ratio: Proporción de duplicados
+Driver Counts: Controladores
+Cloud Gaming Driver Count: Controladores de cloud gaming
+Non-Driver Count: Otros archivos
+About: Acerca de
+? The **vGPU Archive Index** is an open catalog of NVIDIA vGPU drivers and related files preserved for archival and reference use. Entries include release metadata, checksums, Internet Archive download links, and file listings where available.
+: El **índice del archivo vGPU** es un catálogo abierto de controladores NVIDIA vGPU y archivos relacionados, conservados con fines de archivo y consulta. Cada entrada incluye los metadatos de la publicación, sumas de verificación, enlaces de descarga de Internet Archive y, cuando existe, la lista de archivos.
+? The index is generated from the archive database and updated periodically after files are downloaded, uploaded, and verified.
+: El índice se genera a partir de la base de datos del archivo y se actualiza periódicamente, después de descargar, subir y verificar los archivos.
+? Driver names and descriptions are NVIDIA's own and are kept in English, so that they match NVIDIA's documentation and file names.
+: Los nombres y descripciones de los controladores son los de NVIDIA y se mantienen en inglés, para que coincidan con su documentación y sus nombres de archivo.
+Web Index: Índice web
+'For faster search and filtering, use the web interface:': 'Para buscar y filtrar más rápido, usa la interfaz web:'
+Enter Web Search: Abrir la búsqueda web
+You can also browse the Markdown index below.: También puedes explorar el índice en Markdown a continuación.
+How to Use This Index: Cómo usar este índice
+Choose a section and platform from the tables below.: Elige una sección y una plataforma en las tablas de abajo.
+Open a detail page to view metadata, checksums, filenames, and download links.: Abre una página de detalles para ver los metadatos, sumas de verificación, nombres de archivo y enlaces de descarga.
+Prefer torrent downloads when possible; Internet Archive provides both torrent and HTTP options.: Siempre que puedas, descarga por torrent; Internet Archive ofrece tanto torrent como HTTP.
+Index: Índice
+Drivers: Controladores
+Non-Drivers / Misc: Otros archivos / Varios
+Cloud Gaming Drivers: Controladores de cloud gaming
+? These drivers are indexed from NVIDIA's public [AWS S3 gaming driver listing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html). They provide host and GRID vGaming support for devices including Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000, RTX 6000.
+: Estos controladores proceden de la [lista pública de controladores de juegos en AWS S3](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nvidia-gaming-driver.html) de NVIDIA. Ofrecen compatibilidad de host y GRID vGaming para dispositivos como Tesla P40, P4, T10, T4, V100 PCIE 32GB, RTX 8000 y RTX 6000.
+NVIDIA vGPU Archive is a project inspired by <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>: NVIDIA vGPU Archive es un proyecto inspirado en <a href = "https://msdn.itellyou.cn/" >MSDN ITellYou</a>
+Category: Categoría
+Checksum Format: Formato de suma de verificación
+Description: Descripción
+Download Type: Tipo de descarga
+Extra: Información adicional
+Link Type: Tipo de enlace
+Name: Nombre
+Platform Name: Plataforma
+Platform Version: Versión de la plataforma
+Product Families: Familias de productos
+Product Name: Nombre del producto
+Release Date: Fecha de publicación
+Version: Versión
