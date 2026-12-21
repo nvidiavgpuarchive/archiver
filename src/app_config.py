@@ -135,21 +135,17 @@ def _positive_int(section: dict[str, Any], key: str, default: int | None = None)
 
 def load_blacklist(path: str | PathLike[str]) -> BlacklistConfig:
     """
-    The blacklist file is a YAML list of entries with a downloadId (and
-    whatever else helps people remember why, e.g. name and reason). A missing
-    file blacklists nothing.
+    The blacklist file is a YAML list of downloadIds (with comments saying
+    why). A missing file blacklists nothing.
     """
     if not os.path.exists(path):
         return BlacklistConfig()
     with open(path, "r") as f:
-        entries = yaml.safe_load(f) or []
-    if not isinstance(entries, list):
-        raise TypeError(f"{path} must be a list of entries.")
-    download_ids = []
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("downloadId"), str):
-            raise ValueError(f"Every entry in {path} needs a downloadId: {entry!r}")
-        download_ids.append(entry["downloadId"])
+        download_ids = yaml.safe_load(f) or []
+    if not isinstance(download_ids, list) or not all(
+        isinstance(download_id, str) for download_id in download_ids
+    ):
+        raise ValueError(f"{path} must be a list of downloadIds: {download_ids!r}")
     return BlacklistConfig(frozenset(download_ids))
 
 

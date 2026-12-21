@@ -90,10 +90,9 @@ async def test_watch_reloads_when_the_file_is_saved(
 
 
 BLACKLIST = """
-- downloadId: aaaa
-  name: Broken driver
-  reason: 404
-- downloadId: bbbb
+# Broken driver: 404
+- aaaa
+- bbbb
 """
 
 
@@ -106,11 +105,11 @@ def test_blacklist_is_read_from_beside_the_config(config_file: Path) -> None:
     assert config.nvidia_blacklist.download_ids == {"aaaa", "bbbb"}
 
 
-def test_blacklist_entries_need_a_download_id(config_file: Path) -> None:
+def test_blacklist_must_be_a_list_of_download_ids(config_file: Path) -> None:
     from app_config import load_config
 
-    (config_file.parent / "nvidia_blacklist.yaml").write_text("- name: no id\n")
-    with pytest.raises(ValueError, match="downloadId"):
+    (config_file.parent / "nvidia_blacklist.yaml").write_text("- downloadId: x\n")
+    with pytest.raises(ValueError, match="list of downloadIds"):
         load_config(config_file)
 
 

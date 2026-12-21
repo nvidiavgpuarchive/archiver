@@ -66,8 +66,8 @@ uv sync
 3. **Configuration**
    Copy `config.example/` to `config/` and fill in `config/config.yaml`.
    `config/` holds what people write; git ignores it except for
-   `config/nvidia_blacklist.yaml`, the NVIDIA drivers never to download (by
-   downloadId, e.g. ones whose download link NVIDIA broke). What the program
+   `config/nvidia_blacklist.yaml`, a list of the downloadIds of NVIDIA drivers
+   never to download (e.g. ones whose download link NVIDIA broke). What the program
    writes (the database `data/db.sqlite`, the log `data/lastlog.txt`, saved
    login cookies, crash logs) goes in `data/`, which git ignores.
    While a sync runs, saving `config/config.yaml` or the blacklist applies
